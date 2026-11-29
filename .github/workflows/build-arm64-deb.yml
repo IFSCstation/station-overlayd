@@ -48,6 +48,7 @@ jobs:
           rm -rf "$PKG_DIR"
           mkdir -p "$PKG_DIR/DEBIAN"
           mkdir -p "$PKG_DIR/usr/bin"
+          mkdir -p "$PKG_DIR/usr/share/overlayd"
           mkdir -p "$PKG_DIR/usr/lib/systemd/user"
           mkdir -p "$PKG_DIR/etc/overlayd"
 
@@ -62,6 +63,10 @@ jobs:
           # Example config file
           cp packaging/config.toml.example "$PKG_DIR/etc/overlayd/config.toml"
           chmod 644 "$PKG_DIR/etc/overlayd/config.toml"
+
+          # Notification sound (replaceable; embedded copy is the fallback)
+          cp assets/notification.wav "$PKG_DIR/usr/share/overlayd/notification.wav"
+          chmod 644 "$PKG_DIR/usr/share/overlayd/notification.wav"
 
           # DEBIAN/control
           printf '%s\n' \
@@ -89,6 +94,7 @@ jobs:
             'echo ""' \
             'echo "Config file installed at /etc/overlayd/config.toml"' \
             'echo "Copy it to ~/.config/overlayd/config.toml and edit as needed."' \
+            'echo "Notification sound: /usr/share/overlayd/notification.wav (replace and restart to customize)"' \
             'echo "=========================="' \
             > "$PKG_DIR/DEBIAN/postinst"
           chmod 755 "$PKG_DIR/DEBIAN/postinst"

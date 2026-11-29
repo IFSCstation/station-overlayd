@@ -15,6 +15,7 @@ echo "  systemctl --user start overlayd@\$USER.service"
 echo ""
 echo "Config file installed at /etc/overlayd/config.toml"
 echo "Copy it to ~/.config/overlayd/config.toml and edit as needed."
+echo "Notification sound: /usr/share/overlayd/notification.wav (replace and restart to customize)"
 echo "=========================="
 
 exit 0

@@ -1,28 +1,29 @@
 //! Best-effort OS audio integration.
 //!
-//! Volume control goes through `wpctl` (PipeWire). Notification sounds are a
-//! tiny generated WAV streamed to `pw-play` (or `paplay`/`canberra-gtk-play`
-//! as fallbacks). Every operation is best-effort: failures are logged and
-//! ignored so a system without an audio server keeps the overlay working.
+//! Volume control goes through `wpctl` (PipeWire). The notification cue is a
+//! short WAV file: overlayd loads an installed replacement when one exists and
+//! otherwise falls back to the copy embedded in the binary at compile time.
+//! Playback runs on a short-lived helper thread so spawning and waiting for an
+//! audio player can never stall the Wayland event loop or the toast animation.
+//! Failures are logged and ignored so a system without an audio server keeps
+//! the overlay working.
 
+use std::borrow::Cow;
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 /// Volume level 0..=100.
 pub type Volume = i32;
 
-const BEEP_SAMPLE_RATE: u32 = 48_000;
-const BEEP_DURATION_MS: u32 = 140;
-const BEEP_FREQUENCY: f32 = 880.0;
-const BEEP_AMPLITUDE: f32 = 0.22;
+/// Bundled chime used when no installed replacement is found.
+const EMBEDDED_NOTIFICATION_WAV: &[u8] = include_bytes!("../assets/notification.wav");
+/// Reject absurdly large "installed" files before loading them into memory.
+const MAX_WAV_BYTES: usize = 16 * 1024 * 1024;
 
-/// Non-blocking handle for notification sound players.
-///
-/// A player process is spawned with its WAV on stdin and kept here so the
-/// event loop never blocks on playback; `reap()` is called from the existing
-/// once-per-second clock timer.
+/// Notification cue selector. Playback itself is detached from the event loop.
 pub struct NotificationSound {
-    children: Vec<Child>,
+    wav: Cow<'static, [u8]>,
 }
 
 impl Default for NotificationSound {
@@ -33,102 +34,131 @@ impl Default for NotificationSound {
 
 impl NotificationSound {
     pub fn new() -> Self {
-        Self {
-            children: Vec::new(),
+        let (wav, source) = load_notification_wav();
+        if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+            eprintln!("overlayd: audio: notification sound source: {source}");
         }
+        Self { wav }
     }
 
-    /// Play a short, soft beep. Never blocks on the audio server.
-    pub fn play(&mut self) {
-        self.reap();
-        let wav = notification_wav();
-
-        if self.spawn_stdin_player("pw-play", &["--volume=0.5", "-"], &wav) {
-            return;
-        }
-        // paplay reads stdin when no file argument is supplied.
-        if self.spawn_stdin_player("paplay", &["--volume=32768"], &wav) {
-            return;
-        }
-        match Command::new("canberra-gtk-play")
-            .arg("-i")
-            .arg("message")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+    /// Hand the cue to a helper thread and return immediately.
+    pub fn play(&self) {
+        let wav = self.wav.to_vec();
+        if let Err(e) = std::thread::Builder::new()
+            .name("overlayd-sound".into())
+            .spawn(move || play_blocking(&wav))
         {
-            Ok(child) => self.children.push(child),
-            Err(e) => eprintln!(
-                "overlayd: audio: no notification sound player available ({e}); tried pw-play, paplay, canberra-gtk-play"
-            ),
+            eprintln!("overlayd: audio: cannot start sound thread: {e}");
         }
     }
+}
 
-    /// Collect finished player processes so they do not linger as zombies.
-    pub fn reap(&mut self) {
-        self.children
-            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+/// Run the player to completion off the event loop.
+fn play_blocking(wav: &[u8]) {
+    if play_stdin_player("pw-play", &["--volume=0.5", "-"], wav) {
+        return;
     }
+    // paplay reads stdin when no file argument is supplied.
+    if play_stdin_player("paplay", &["--volume=32768"], wav) {
+        return;
+    }
+    match Command::new("canberra-gtk-play")
+        .arg("-i")
+        .arg("message")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("overlayd: audio: canberra-gtk-play exited {status:?}"),
+        Err(e) => eprintln!(
+            "overlayd: audio: no notification sound player available ({e}); tried pw-play, paplay, canberra-gtk-play"
+        ),
+    }
+}
 
-    fn spawn_stdin_player(&mut self, program: &str, args: &[&str], wav: &[u8]) -> bool {
-        let mut child = match Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return false,
-        };
-        let wrote = child
-            .stdin
-            .take()
-            .map(|mut stdin| stdin.write_all(wav).is_ok())
-            .unwrap_or(false);
-        if wrote {
-            self.children.push(child);
-            true
-        } else {
-            let _ = child.kill();
-            let _ = child.wait();
+/// Spawn a player, stream `wav` to its stdin, and wait for it to finish.
+/// Returns true only when the player exited successfully.
+fn play_stdin_player(program: &str, args: &[&str], wav: &[u8]) -> bool {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let wrote = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(wav).is_ok())
+        .unwrap_or(false);
+    if !wrote {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    match child.wait() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+                eprintln!("overlayd: audio: {program} exited {status:?}");
+            }
+            false
+        }
+        Err(e) => {
+            eprintln!("overlayd: audio: {program} wait failed: {e}");
             false
         }
     }
 }
 
-/// Build a mono 16-bit PCM WAV with a short sine beep and fade envelope.
-fn notification_wav() -> Vec<u8> {
-    let samples_per_channel = (BEEP_SAMPLE_RATE * BEEP_DURATION_MS) / 1000;
-    let data_len = (samples_per_channel as usize) * 2; // 16-bit mono
-    let mut wav = Vec::with_capacity(44 + data_len);
-
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&BEEP_SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(BEEP_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data_len as u32).to_le_bytes());
-
-    let total = samples_per_channel as f32;
-    for i in 0..samples_per_channel {
-        let t = i as f32 / BEEP_SAMPLE_RATE as f32;
-        // Quick attack and release avoid clicks at the start/end.
-        let attack = (i as f32 / (BEEP_SAMPLE_RATE as f32 * 0.008)).min(1.0);
-        let release = ((total - i as f32) / (BEEP_SAMPLE_RATE as f32 * 0.035)).min(1.0);
-        let envelope = attack.min(release).clamp(0.0, 1.0);
-        let sample = (t * BEEP_FREQUENCY * std::f32::consts::TAU).sin() * BEEP_AMPLITUDE * envelope;
-        let pcm = (sample * i16::MAX as f32).round() as i16;
-        wav.extend_from_slice(&pcm.to_le_bytes());
+/// Candidate locations for a replaceable, installed notification WAV.
+/// The first readable valid file wins; otherwise the embedded copy is used.
+fn notification_sound_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("notification.wav"));
+        }
     }
-    wav
+    paths.push(PathBuf::from("/usr/share/overlayd/notification.wav"));
+    paths
+}
+
+/// Minimal sanity check before handing bytes to an external player.
+fn valid_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+/// Select the installed WAV, falling back to the embedded default.
+fn load_notification_wav() -> (Cow<'static, [u8]>, String) {
+    for path in notification_sound_paths() {
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() <= MAX_WAV_BYTES && valid_wav(&bytes) => {
+                return (Cow::Owned(bytes), path.display().to_string());
+            }
+            Ok(bytes) if bytes.len() > MAX_WAV_BYTES => eprintln!(
+                "overlayd: audio: ignoring oversized notification WAV {}",
+                path.display()
+            ),
+            Ok(_) => eprintln!(
+                "overlayd: audio: ignoring invalid notification WAV {}",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "overlayd: audio: cannot read notification WAV {}: {e}",
+                path.display()
+            ),
+        }
+    }
+    (
+        Cow::Borrowed(EMBEDDED_NOTIFICATION_WAV),
+        "embedded default".to_string(),
+    )
 }
 
 /// Run `wpctl get-volume <id>` and return the parsed 0..=100 level, or None.
@@ -204,17 +234,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_wav_is_well_formed() {
-        let wav = notification_wav();
-        assert_eq!(&wav[..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[12..16], b"fmt ");
-        assert_eq!(&wav[36..40], b"data");
+    fn embedded_notification_wav_is_well_formed() {
+        let wav = EMBEDDED_NOTIFICATION_WAV;
+        assert!(valid_wav(wav));
         let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
         assert_eq!(wav.len(), 44 + data_len);
-        assert_eq!(
-            data_len,
-            (BEEP_SAMPLE_RATE * BEEP_DURATION_MS / 1000) as usize * 2
-        );
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+    }
+
+    #[test]
+    fn valid_wav_rejects_garbage() {
+        assert!(!valid_wav(b"not a wav"));
+        assert!(!valid_wav(&[0u8; 64]));
     }
 }

@@ -51,6 +51,9 @@ const TOAST_SLIDE_STEPS: u32 = 15;
 const TOAST_SLIDE_STEP: Duration = Duration::from_millis(16);
 /// Safety net for a surface that never becomes configurable.
 const TOAST_SLIDE_FALLBACK: Duration = Duration::from_millis(2000);
+/// Defer the cue until the surface is shown and the entrance has painted.
+/// Audio player startup must never delay the toast's appearance.
+const NOTIFICATION_SOUND_DELAY: Duration = Duration::from_millis(80);
 
 /// What to do when a slide finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +169,10 @@ pub struct App {
     toast_slide: Option<ToastSlide>,
     /// calloop repeating timer that advances and commits `toast_progress`.
     toast_slide_timer: Option<RegistrationToken>,
+    /// Deferred notification cue, so audio startup cannot delay the slide.
+    sound_timer: Option<RegistrationToken>,
+    /// Invalidates deferred cues without being touched by slide generation.
+    sound_generation: u64,
     /// The surface was created for a menu show and has not run its entrance
     /// animation yet.
     menu_entrance_pending: bool,
@@ -248,6 +255,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         toast_progress: 1.0,
         toast_slide: None,
         toast_slide_timer: None,
+        sound_timer: None,
+        sound_generation: 0,
         menu_entrance_pending: false,
     };
 
@@ -318,7 +327,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Timer::from_duration(Duration::from_secs(1)),
         move |_, _, app: &mut App| {
             app.update_clock();
-            app.sound.reap();
             TimeoutAction::ToDuration(Duration::from_secs(1))
         },
     )?;
@@ -962,6 +970,37 @@ impl App {
         self.toast_generation = self.toast_generation.wrapping_add(1);
     }
 
+    /// Cancel a cue that has not fired yet, so rapid replacements beep once.
+    fn cancel_notification_sound(&mut self) {
+        if let Some(token) = self.sound_timer.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    /// Schedule the cue on a later event-loop turn. By the time it fires the
+    /// surface exists and the first slide frame has been committed, so even a
+    /// slow audio-server connection cannot hold up the toast's appearance.
+    fn schedule_notification_sound(&mut self) {
+        self.cancel_notification_sound();
+        let generation = self.sound_generation;
+        match self.loop_handle.insert_source(
+            Timer::from_duration(NOTIFICATION_SOUND_DELAY),
+            move |_, _, app: &mut App| {
+                app.sound_timer = None;
+                if app.sound_generation == generation {
+                    app.sound.play();
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            Ok(token) => self.sound_timer = Some(token),
+            Err(e) => {
+                eprintln!("overlayd: sound timer unavailable: {e}; playing cue now");
+                self.sound.play();
+            }
+        }
+    }
+
     /// Start a slide to `to` (0 = on-screen, 1 = off-screen). A calloop timer
     /// writes an explicit position and commits a fresh buffer every 16 ms, so
     /// the motion does not depend on Slint's animation clock or on
@@ -1109,9 +1148,9 @@ impl App {
         // A notification arriving during the slide-out must keep the surface
         // alive and reuse the card instead of letting the stale timer hide it.
         self.cancel_toast_slide();
-        // The audible cue fires whenever a notification becomes visible,
-        // including queue promotions and replacements of the current toast.
-        self.sound.play();
+        // Separate from `toast_generation`: starting a slide invalidates that
+        // counter, but must not cancel a cue that is already deferred.
+        self.sound_generation = self.sound_generation.wrapping_add(1);
 
         if let Some(ui) = self.ui.as_ref() {
             ui.set_toast_kind(notification.kind_index());
@@ -1122,6 +1161,9 @@ impl App {
 
         if self.toast_visible {
             self.request_frame_if_dirty();
+            // No new entrance to wait for, but still keep audio work off the
+            // current redraw turn.
+            self.schedule_notification_sound();
             return;
         }
 
@@ -1146,6 +1188,8 @@ impl App {
         if inserted.is_err() {
             self.set_toast_progress(0.0);
         }
+        // Deferred so the surface show and first slide frame happen first.
+        self.schedule_notification_sound();
     }
 
     /// Slide the card out and only then hide the surface. The core
@@ -1153,6 +1197,9 @@ impl App {
     /// cannot truncate the reverse motion. If nothing was visible, hide now.
     fn clear_toast(&mut self) {
         let was_visible = self.toast_visible;
+        // A toast being dismissed should not beep afterwards.
+        self.cancel_notification_sound();
+        self.sound_generation = self.sound_generation.wrapping_add(1);
         // Invalidate a reveal that has not fired yet.
         self.toast_generation = self.toast_generation.wrapping_add(1);
         self.toast_visible = false;
