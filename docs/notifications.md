@@ -858,7 +858,7 @@ remain part of the M3 test matrix.
 | `src/ipc.rs` | `Notify(Notification)`; JSON/legacy parsing; `WireNotification`; bounded line reader; read/write timeouts; `0600`; one command per connection; tests |
 | `src/core/mod.rs` | `State.notification`; `Event::NotificationVisible`; `Command::{ShowSurface, HideSurface, ApplyMenu}`; remove `IpcMsg::Notify` and `Command::Redraw`; transition tests |
 | `src/wl/app.rs` | `Center` + timer + generation; push/expiry/replacement; `hide_menu` vs `hide_overlay`; split `ensure_surface` / `apply_menu` / `destroy_surface`; toast props; IPC routing; pad grab decision; deferred notification sound trigger |
-| `src/audio.rs` | installed/embedded notification WAV selection, detached `pw-play`/`paplay`/`canberra-gtk-play` playback; existing `wpctl` volume control unchanged |
+| `src/audio.rs` | installed/embedded notification WAV selection, detached `pw-play`/`paplay`/`canberra-gtk-play` playback; `wpctl` volume and mute control |
 | `assets/notification.wav` | committed WAV cue; embedded as fallback and installed to `/usr/share/overlayd/` |
 | `src/modules/mod.rs` | stop registering the notify module; menu registration unchanged |
 | `src/modules/notify/mod.rs` | delete (inert placeholder; notifications are no longer a `Module`) |

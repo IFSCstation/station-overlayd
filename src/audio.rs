@@ -161,16 +161,21 @@ fn load_notification_wav() -> (Cow<'static, [u8]>, String) {
     )
 }
 
-/// Run `wpctl get-volume <id>` and return the parsed 0..=100 level, or None.
-fn get_volume_for_sink(id: u32) -> Option<Volume> {
+/// Run `wpctl get-volume <id>` and return its first output line.
+/// Expected: "Volume: 0.50" or "Volume: 0.50 [MUTED]".
+fn get_volume_line(id: u32) -> Option<String> {
     let out = Command::new("wpctl")
         .arg("get-volume")
         .arg(id.to_string())
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?;
-    // Expected format: "Volume: 0.50" or "Volume: 0.50 [muted]"
+    text.lines().next().map(str::to_owned)
+}
+
+/// Run `wpctl get-volume <id>` and return the parsed 0..=100 level, or None.
+fn get_volume_for_sink(id: u32) -> Option<Volume> {
+    let line = get_volume_line(id)?;
     let value = line.split_whitespace().nth(1)?.parse::<f32>().ok()?;
     Some((value * 100.0).round() as Volume)
 }
@@ -204,6 +209,46 @@ fn default_sink_id() -> Option<u32> {
 pub fn get_volume() -> Option<Volume> {
     let id = default_sink_id()?;
     get_volume_for_sink(id)
+}
+
+/// Whether the default sink is muted. None when PipeWire is unavailable.
+pub fn is_muted() -> Option<bool> {
+    let id = default_sink_id()?;
+    Some(line_is_muted(&get_volume_line(id)?))
+}
+
+/// Parse the `[MUTED]` marker from a `wpctl get-volume` line.
+fn line_is_muted(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("muted")
+}
+
+/// Set the default sink's mute state. Best-effort.
+pub fn set_mute(muted: bool) {
+    let id = match default_sink_id() {
+        Some(id) => id,
+        None => {
+            eprintln!("overlayd: audio: no default sink found");
+            return;
+        }
+    };
+    let value = if muted { "1" } else { "0" };
+    let status = Command::new("wpctl")
+        .arg("set-mute")
+        .arg(id.to_string())
+        .arg(value)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => eprintln!("overlayd: audio: wpctl set-mute exited {s:?}"),
+        Err(e) => eprintln!("overlayd: audio: wpctl set-mute error: {e}"),
+    }
+}
+
+/// Flip the default sink's mute state and return the new state.
+pub fn toggle_mute() -> Option<bool> {
+    let muted = is_muted()?;
+    set_mute(!muted);
+    Some(!muted)
 }
 
 /// Set the default sink volume to `level` (0..=100). Best-effort.
@@ -247,5 +292,12 @@ mod tests {
     fn valid_wav_rejects_garbage() {
         assert!(!valid_wav(b"not a wav"));
         assert!(!valid_wav(&[0u8; 64]));
+    }
+
+    #[test]
+    fn parses_wpctl_mute_marker() {
+        assert!(!line_is_muted("Volume: 0.36"));
+        assert!(line_is_muted("Volume: 0.36 [MUTED]"));
+        assert!(line_is_muted("Volume: 0.36 [muted]"));
     }
 }

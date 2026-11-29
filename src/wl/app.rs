@@ -146,6 +146,10 @@ pub struct App {
     speaker_submenu_open: bool,
     /// Volume level 0..=100 shown in the submenu slider (synced to the OS).
     volume_level: i32,
+    /// Mute state of the default sink, mirrored from `wpctl`.
+    volume_muted: bool,
+    /// Speaker submenu row: 0 = slider, 1 = mute button.
+    volume_focus: i32,
     /// Whether the power submenu is open.
     power_submenu_open: bool,
     /// Selected power entry: 0 = shutdown, 1 = reboot.
@@ -244,6 +248,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         focused_button: 0,
         speaker_submenu_open: false,
         volume_level: 50,
+        volume_muted: false,
+        volume_focus: 0,
         power_submenu_open: false,
         power_selection: 0,
         notifications: notify::Center::new(),
@@ -433,6 +439,30 @@ impl App {
                             }
                             return; // consumed while the power submenu is open
                         }
+                        // Speaker submenu: up/down switches between the slider
+                        // and the mute button (left/right still adjusts volume
+                        // while the slider has focus).
+                        if self.speaker_submenu_open && (code == 0x11 || code == 0x01) {
+                            let dir = if code == 0x01 {
+                                analog_direction(value)
+                            } else {
+                                value
+                            };
+                            if let Some(pressed) =
+                                self.pad_manager
+                                    .check_axis_transition(pad.device_index, code, dir)
+                            {
+                                if pressed && dir != 0 {
+                                    self.volume_focus = if dir < 0 { 0 } else { 1 };
+                                    let _ = self
+                                        .ui
+                                        .as_ref()
+                                        .map(|u| u.set_volume_focus(self.volume_focus));
+                                    self.request_frame_if_dirty();
+                                }
+                            }
+                            return; // consumed while the speaker submenu is open
+                        }
                         if code == 0x10 || code == 0x00 {
                             // Hat values are already -1/0/1; the analog stick
                             // is normalized to -127..=127 and needs a dead zone
@@ -454,27 +484,32 @@ impl App {
                                         return; // consumed
                                     }
                                     // When the speaker submenu is open, left/right
-                                    // adjusts the volume slider instead of moving
-                                    // button focus.
+                                    // adjusts the volume slider while it has focus;
+                                    // with the mute button focused it is consumed
+                                    // so the bottom bar does not move.
                                     if self.speaker_submenu_open {
-                                        let step = 10;
-                                        let new_level = if dir < 0 {
-                                            self.volume_level.saturating_sub(step)
-                                        } else {
-                                            self.volume_level.saturating_add(step).min(100)
-                                        };
-                                        if new_level != self.volume_level {
-                                            // Clamp to 0..=100 so the slider never
-                                            // renders off-track (negative or >100).
-                                            let level = new_level.clamp(0, 100);
-                                            self.volume_level = level;
-                                            let _ =
-                                                self.ui.as_ref().map(|u| u.set_volume_level(level));
-                                            // Persist to the OS.
-                                            audio::set_volume(level);
+                                        if self.volume_focus == 0 {
+                                            let step = 10;
+                                            let new_level = if dir < 0 {
+                                                self.volume_level.saturating_sub(step)
+                                            } else {
+                                                self.volume_level.saturating_add(step).min(100)
+                                            };
+                                            if new_level != self.volume_level {
+                                                // Clamp to 0..=100 so the slider never
+                                                // renders off-track (negative or >100).
+                                                let level = new_level.clamp(0, 100);
+                                                self.volume_level = level;
+                                                let _ = self
+                                                    .ui
+                                                    .as_ref()
+                                                    .map(|u| u.set_volume_level(level));
+                                                // Persist to the OS.
+                                                audio::set_volume(level);
+                                            }
                                         }
                                         self.request_frame_if_dirty();
-                                        return; // consumed for volume
+                                        return; // consumed by the speaker submenu
                                     }
 
                                     if dir < 0 {
@@ -521,9 +556,11 @@ impl App {
                         // 0x134) cancels an open submenu without acting.
                         self.power_submenu_open = false;
                         self.speaker_submenu_open = false;
+                        self.volume_focus = 0;
                         if let Some(ui) = self.ui.as_ref() {
                             let _ = ui.set_power_submenu_open(false);
                             let _ = ui.set_speaker_submenu_open(false);
+                            let _ = ui.set_volume_focus(0);
                         }
                         self.request_frame_if_dirty();
                         return; // consumed
@@ -533,6 +570,17 @@ impl App {
                         self.hide_menu();
                         return; // consumed
                     }
+                    core::PadEventKind::ButtonPressed(0x130)
+                        if self.speaker_submenu_open && self.volume_focus == 1 =>
+                    {
+                        // Mute button focused: toggle the sink's mute state.
+                        if let Some(muted) = audio::toggle_mute() {
+                            self.volume_muted = muted;
+                            let _ = self.ui.as_ref().map(|u| u.set_volume_muted(muted));
+                        }
+                        self.request_frame_if_dirty();
+                        return; // consumed by the mute button
+                    }
                     core::PadEventKind::ButtonPressed(0x130) if self.focused_button == 1 => {
                         // Speaker/volume button: toggle the submenu.
                         self.speaker_submenu_open = !self.speaker_submenu_open;
@@ -540,12 +588,19 @@ impl App {
                             .ui
                             .as_ref()
                             .map(|u| u.set_speaker_submenu_open(self.speaker_submenu_open));
-                        // When opening, reflect the real OS volume on the slider.
+                        // When opening, reflect the real OS state and start on
+                        // the slider row.
                         if self.speaker_submenu_open {
+                            self.volume_focus = 0;
+                            let _ = self.ui.as_ref().map(|u| u.set_volume_focus(0));
                             if let Some(level) = audio::get_volume() {
                                 let level = level.clamp(0, 100);
                                 self.volume_level = level;
                                 let _ = self.ui.as_ref().map(|u| u.set_volume_level(level));
+                            }
+                            if let Some(muted) = audio::is_muted() {
+                                self.volume_muted = muted;
+                                let _ = self.ui.as_ref().map(|u| u.set_volume_muted(muted));
                             }
                         }
                         self.request_frame_if_dirty();
@@ -886,11 +941,13 @@ impl App {
     fn reset_menu_state(&mut self) {
         self.focused_button = 0;
         self.speaker_submenu_open = false;
+        self.volume_focus = 0;
         self.power_submenu_open = false;
         self.power_selection = 0;
         if let Some(ui) = self.ui.as_ref() {
             let _ = ui.set_focused_button(0);
             let _ = ui.set_speaker_submenu_open(false);
+            let _ = ui.set_volume_focus(0);
             let _ = ui.set_power_submenu_open(false);
             let _ = ui.set_power_selection(0);
         }

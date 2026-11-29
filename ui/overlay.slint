@@ -28,6 +28,10 @@ export component Overlay inherits Window {
     in-out property <bool> speaker_submenu_open: false;
     // Volume level 0..=100. Driven by the submenu slider and synced to the OS.
     in-out property <int> volume_level: 50;
+    // Mute state of the default sink, synced from `wpctl`.
+    in-out property <bool> volume_muted: false;
+    // Which row of the speaker submenu has focus: 0 = slider, 1 = mute button.
+    in-out property <int> volume_focus: 0;
 
     // Power submenu. Uses the exact same window geometry/style as the volume
     // submenu (above the power button, index 2). Lets the user shut down or
@@ -244,13 +248,26 @@ export component Overlay inherits Window {
             horizontal-alignment: right;
         }
 
+        // Slider selection highlight. Up/down focuses this row when the
+        // speaker submenu is open; the mute button uses the same treatment.
+        Rectangle {
+            x: 14px;
+            y: 52px;
+            width: 112px;
+            height: 34px;
+            border-radius: 6px;
+            background: volume_focus == 0 ? #333333 : #2a2a2a;
+            border-width: volume_focus == 0 ? 2px : 0px;
+            border-color: #3d8bff;
+        }
+
         // Slider track.
         Rectangle {
             x: 20px;
             y: 64px;
             width: 100px;
             height: 6px;
-            background: #555555;
+            background: volume_focus == 0 ? #777777 : #555555;
         }
 
         // Slider thumb; position maps volume_level (0..=100) onto the track.
@@ -259,7 +276,28 @@ export component Overlay inherits Window {
             y: 64px - 4px;
             width: 12px;
             height: 14px;
-            background: focused_button == 1 && speaker_submenu_open ? #3d8bff : #ffffff;
+            background: volume_muted ? #777777 : (volume_focus == 0 ? #3d8bff : #ffffff);
+        }
+
+        // Mute toggle. Up/down focuses it; BTN_SOUTH flips the sink's mute state.
+        Rectangle {
+            x: 20px;
+            y: 108px;
+            width: 100px;
+            height: 36px;
+            border-radius: 6px;
+            background: volume_focus == 1 ? #3d8bff : #2a2a2a;
+            border-width: volume_focus == 1 ? 2px : 0px;
+            border-color: #ffffff;
+
+            Text {
+                text: volume_muted ? "UNMUTE" : "MUTE";
+                font-family: "Roboto";
+                font-size: 14px;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
     }
 
