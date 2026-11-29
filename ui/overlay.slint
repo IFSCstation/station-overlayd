@@ -212,6 +212,29 @@ export component Overlay inherits Window {
                 vertical-alignment: center;
             }
         }
+
+        // Label above the focused button. The pill keeps it readable over
+        // whatever is behind the click-through surface.
+        Rectangle {
+            x: parent.width / 2 - 152px + focused_button * 80px;
+            // Small gap between the label pill and the button below it.
+            y: -10px;
+            width: 64px;
+            height: 16px;
+            border-radius: 8px;
+            background: #00000099;
+
+            Text {
+                text: focused_button == 0 ? "INÍCIO"
+                    : focused_button == 1 ? "VOLUME"
+                    : focused_button == 2 ? "ENERGIA" : "FECHAR";
+                font-family: "Roboto";
+                font-size: 14px;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
     }
 
     // Speaker / volume submenu: a small window on top of the speaker button

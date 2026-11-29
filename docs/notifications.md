@@ -1025,6 +1025,8 @@ full test matrix below passes; idle CPU/RSS return to baseline after the toast.
   stay in English.
 - All four trophy levels show the correct colour and label (`BRONZE`, `PRATA`,
   `OURO`, `PLATINA`); generic has no right-side marker.
+- Focused bottom-bar button shows its label (`INÍCIO`, `VOLUME`, `ENERGIA`,
+  `FECHAR`) above the icon.
 - Placeholder icon and trophy glyph render from the generated subset.
 - Re-run the subset verification: the generated cmap contains all six required
   codepoints and the output size is in the expected ~2 KB range.
