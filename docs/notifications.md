@@ -50,7 +50,7 @@ Values above 30000 are clamped to 30000.
 - Sticky / non-expiring notifications.
 - Multiple simultaneously stacked toasts.
 - DND mode, priorities, selectable sound themes or per-notification sound
-  selection. (A single fixed beep is in scope; see §8.)
+  selection. (A single fixed WAV cue is in scope; see §8.)
 - A separate Wayland notification surface.
 - Persistent IPC connections.
 - Real image loading / rendering of `icon`.
@@ -735,10 +735,9 @@ Layout: 380×96 px card, top-right, rounded 10 px, background `#1e1e24f2`.
 - Right:
   - trophy: 32 px trophy glyph (`U+EA23`) tinted by level, plus a level label
     ("BRONZE", "SILVER", "GOLD", "PLATINUM");
-  - generic: 28 px `notifications` glyph (`U+E7F5`) in `#5ac8fa`, plus a
-    "NOTIFICATION" label.
+  - generic: no right-side marker.
 - Level colours: bronze `#cd7f32`, silver `#c0c0c0`, gold `#ffd700`, platinum
-  `#9ad9ff`. Generic accent: `#5ac8fa`.
+  `#9ad9ff`.
 
 The trophy glyph colour conveys the level; no separate per-level artwork is
 needed.
@@ -782,15 +781,30 @@ ToastCard {
 
 ### Sound cue
 
-A single fixed, short beep is played whenever a notification is **presented**
+A single fixed audio cue is played whenever a notification is **presented**
 (first activation, current replacement, or queue promotion). Queued items and
-pending replacements are silent because nothing becomes visible. The WAV is
-generated in code (48 kHz, mono, 16-bit, ~140 ms sine with a fast attack and
-release) and streamed on stdin to `pw-play`, falling back to `paplay` and then
-`canberra-gtk-play`. There is no sound asset to install and no IPC field for
-sound selection. Playback is best-effort: a missing player or audio server is
-logged once per attempt and never blocks the Wayland event loop. Player
-processes are reaped by the existing once-per-second timer.
+pending replacements are silent because nothing becomes visible.
+
+The cue is a real WAV file. `assets/notification.wav` is committed as-is and
+embedded into the binary with `include_bytes!` as an always-available fallback.
+There is no generation script. An installed replacement is preferred, in this
+order:
+
+1. `notification.wav` next to the running executable.
+2. `/usr/share/overlayd/notification.wav` (the Debian package installs it
+   here).
+
+A candidate is used only if it is a valid RIFF/WAVE file under 16 MiB; bad
+files are logged and skipped. The sound is selected once at daemon startup, so
+replacing the installed file requires a daemon restart. There is no IPC field
+for sound selection, and no per-notification sound choice.
+
+The selected bytes are streamed on stdin to `pw-play`, falling back to `paplay`
+and then `canberra-gtk-play`. Playback is handed to a short-lived helper thread
+and the cue is scheduled on a later event-loop turn, after the surface is shown
+and its first slide frame has been committed. Spawning or waiting for an audio
+player therefore never delays the toast's appearance or stalls the animation.
+Playback is best-effort: a missing player or audio server is logged and ignored.
 
 ### Fonts and reproducible subsetting
 
@@ -810,7 +824,8 @@ Reproducibility lives in:
   not committed (≈15 MB); the pinned URL + checksum is the reproducible
   reference.
 
-Required codepoints (all present in the generated subset):
+Codepoints present in the generated subset (the generic bell is retained in the
+subset but is no longer rendered):
 
 | purpose | Material name | codepoint |
 |---|---|---|
@@ -818,7 +833,7 @@ Required codepoints (all present in the generated subset):
 | volume (existing) | `volume_off` | `U+E04F` |
 | close (existing) | `close` | `U+E5CD` |
 | trophy | `emoji_events` | `U+EA23` |
-| generic notification | `notifications` | `U+E7F5` |
+| generic notification (unused) | `notifications` | `U+E7F5` |
 | placeholder icon | `image` | `U+E3F4` |
 
 The canonical source is the Material Symbols Rounded **variable** font, pinned
@@ -842,8 +857,9 @@ remain part of the M3 test matrix.
 | `src/notify/mod.rs` | **new**: `Kind`, `TrophyLevel`, `Notification`, `Center`, `Change`, duration constants, validation helpers, unit tests |
 | `src/ipc.rs` | `Notify(Notification)`; JSON/legacy parsing; `WireNotification`; bounded line reader; read/write timeouts; `0600`; one command per connection; tests |
 | `src/core/mod.rs` | `State.notification`; `Event::NotificationVisible`; `Command::{ShowSurface, HideSurface, ApplyMenu}`; remove `IpcMsg::Notify` and `Command::Redraw`; transition tests |
-| `src/wl/app.rs` | `Center` + timer + generation; push/expiry/replacement; `hide_menu` vs `hide_overlay`; split `ensure_surface` / `apply_menu` / `destroy_surface`; toast props; IPC routing; pad grab decision; notification sound trigger and player reaping |
-| `src/audio.rs` | generated notification WAV + non-blocking `pw-play`/`paplay`/`canberra-gtk-play` players; existing `wpctl` volume control unchanged |
+| `src/wl/app.rs` | `Center` + timer + generation; push/expiry/replacement; `hide_menu` vs `hide_overlay`; split `ensure_surface` / `apply_menu` / `destroy_surface`; toast props; IPC routing; pad grab decision; deferred notification sound trigger |
+| `src/audio.rs` | installed/embedded notification WAV selection, detached `pw-play`/`paplay`/`canberra-gtk-play` playback; existing `wpctl` volume control unchanged |
+| `assets/notification.wav` | committed WAV cue; embedded as fallback and installed to `/usr/share/overlayd/` |
 | `src/modules/mod.rs` | stop registering the notify module; menu registration unchanged |
 | `src/modules/notify/mod.rs` | delete (inert placeholder; notifications are no longer a `Module`) |
 | `src/main.rs` | `mod notify;`; CLI flags for `trophy`, structured `notify`, `send`; usage text; non-zero exit on `err` |
@@ -899,7 +915,7 @@ notification. Visual correctness and the toast card are M3.
 ### M3 — Slint presentation, icon subset, animation, sound, Wayland input behavior
 
 - `ToastCard`, `menu_visible` gating, level colours, labels, mirrored slide-in/out.
-- Generated beep on presentation, best-effort and non-blocking (§8).
+- Bundled/installed WAV cue on presentation, best-effort and non-blocking (§8).
 - Canonical font source + script + regenerated subset (or documented fallback).
 - Passivity verification: pointer, touch (if available), keyboard, gamepad,
   menu-over-toast.
@@ -1074,8 +1090,9 @@ full test matrix below passes; idle CPU/RSS return to baseline after the toast.
 - Pointer, touch, keyboard and gamepad input reach the underlying application
   during a toast; the menu still works normally.
 - Timer arms/resets/cancels correctly; stale callbacks cannot expire a newer
-  notification; no background threads. The fixed sound cue fires on
-  presentation only and does not block the event loop.
+  notification; the Wayland event loop stays single-threaded. The fixed sound
+  cue fires on presentation only, on a detached helper thread, and cannot
+  delay the toast.
 - IPC is bounded, timed, `0600`, one command per connection; malformed,
   oversized and stalled input cannot crash the daemon or stall it beyond the
   documented read+write timeout bound; `ok` means accepted.

@@ -32,7 +32,7 @@ The script downloads the pinned source into `ui/fonts/source/` when it is
 absent, verifies the SHA-256, instances the variable font, and writes the
 runtime subset. It fails closed if any step or glyph is missing.
 
-Required codepoints:
+Codepoints in the subset (the generic bell is retained but no longer rendered):
 
 | purpose | Material name | codepoint |
 |---|---|---|
@@ -40,5 +40,5 @@ Required codepoints:
 | volume (existing) | `volume_off` | `U+E04F` |
 | close (existing) | `close` | `U+E5CD` |
 | trophy | `emoji_events` | `U+EA23` |
-| generic notification | `notifications` | `U+E7F5` |
+| generic notification (unused) | `notifications` | `U+E7F5` |
 | placeholder icon | `image` | `U+E3F4` |

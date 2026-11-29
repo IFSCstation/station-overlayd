@@ -1,8 +1,8 @@
 // Notification toast card (docs/notifications.md §8).
 //
 // Rendered inside the single Overlay root. The glyphs come from the
-// reproducible Material Symbols Rounded subset (trophy / notifications /
-// image) plus the existing bottom-bar icons.
+// reproducible Material Symbols Rounded subset (trophy / image) plus the
+// existing bottom-bar icons.
 
 import "fonts/Roboto-Regular.ttf";
 import "fonts/MaterialSymbolsRounded.ttf";
@@ -94,35 +94,6 @@ export component ToastCard inherits Rectangle {
         font-family: "Roboto";
         font-size: 10px;
         color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    // Generic notification bell.
-    Text {
-        visible: kind == 0;
-        x: 306px;
-        y: 16px;
-        width: 60px;
-        height: 44px;
-        text: "\u{e7f5}"; // notifications
-        font-family: "Material Symbols Rounded";
-        font-size: 30px;
-        color: #5ac8fa;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    Text {
-        visible: kind == 0;
-        x: 296px;
-        y: 62px;
-        width: 80px;
-        height: 18px;
-        text: "NOTIFICATION";
-        font-family: "Roboto";
-        font-size: 9px;
-        color: #5ac8fa;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
