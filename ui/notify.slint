@@ -21,31 +21,47 @@ export component ToastCard inherits Rectangle {
     in property <string> description: "";
 
     // Placeholder source/game icon. `icon` from IPC is notification-specific
-    // artwork and is deliberately never loaded in the POC.
-    Rectangle {
+    // artwork and is deliberately never loaded in the POC. Disabled for now;
+    // re-enabling it will require restoring the previous text/icon positions.
+    // Rectangle {
+    //     x: 16px;
+    //     y: 16px;
+    //     width: 64px;
+    //     height: 64px;
+    //     border-radius: 14px;
+    //     background: #2b2b33;
+    //
+    //     Text {
+    //         text: "\u{e3f4}"; // image
+    //         font-family: "Material Symbols Rounded";
+    //         font-size: 32px;
+    //         color: #b8b8c8;
+    //         width: parent.width;
+    //         height: parent.height;
+    //         horizontal-alignment: center;
+    //         vertical-alignment: center;
+    //     }
+    // }
+
+    // Trophy glyph, tinted by level, inline with the title at the left edge.
+    Text {
+        visible: kind == 1;
         x: 16px;
         y: 16px;
-        width: 64px;
-        height: 64px;
-        border-radius: 14px;
-        background: #2b2b33;
-
-        Text {
-            text: "\u{e3f4}"; // image
-            font-family: "Material Symbols Rounded";
-            font-size: 32px;
-            color: #b8b8c8;
-            width: parent.width;
-            height: parent.height;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        width: 28px;
+        height: 30px;
+        text: "\u{ea23}"; // emoji_events
+        font-family: "Material Symbols Rounded";
+        font-size: 22px;
+        color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     Text {
-        x: 96px;
+        x: kind == 1 ? 48px : 16px;
         y: 16px;
-        width: 190px;
+        width: kind == 1 ? 316px : 348px;
         height: 30px;
         text: title;
         font-family: "Roboto";
@@ -56,9 +72,9 @@ export component ToastCard inherits Rectangle {
     }
 
     Text {
-        x: 96px;
+        x: kind == 1 ? 48px : 16px;
         y: 48px;
-        width: 190px;
+        width: kind == 1 ? 316px : 348px;
         height: 36px;
         text: description;
         font-family: "Roboto";
@@ -67,34 +83,5 @@ export component ToastCard inherits Rectangle {
         wrap: word-wrap;
         overflow: clip;
         vertical-alignment: top;
-    }
-
-    // Trophy glyph, tinted by level.
-    Text {
-        visible: kind == 1;
-        x: 306px;
-        y: 16px;
-        width: 60px;
-        height: 44px;
-        text: "\u{ea23}"; // emoji_events
-        font-family: "Material Symbols Rounded";
-        font-size: 32px;
-        color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    Text {
-        visible: kind == 1;
-        x: 296px;
-        y: 62px;
-        width: 80px;
-        height: 18px;
-        text: level == 0 ? "BRONZE" : level == 1 ? "PRATA" : level == 2 ? "OURO" : "PLATINA";
-        font-family: "Roboto";
-        font-size: 10px;
-        color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
-        horizontal-alignment: center;
-        vertical-alignment: center;
     }
 }

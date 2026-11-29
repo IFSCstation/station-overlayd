@@ -731,16 +731,17 @@ of truth in `src/notify`.
 
 Layout: 380×96 px card, top-right, rounded 10 px, background `#1e1e24f2`.
 
-- Left: 64×64 rounded placeholder game/app icon with a 28 px `image` glyph
-  (`U+E3F4`). This is the "icon placeholder" for the POC; `icon` from IPC is
-  not rendered.
-- Middle: title (20 px, white, `overflow: elide`) and description (14 px,
+- Placeholder: the 64×64 rounded game/app icon and its 28 px `image` glyph
+  (`U+E3F4`) are commented out in `ui/notify.slint` for now. No space is
+  reserved for it; re-enabling it requires restoring the previous x positions.
+  `icon` from IPC is not rendered.
+- Trophy marker, at the left edge and inline with the title:
+  - trophy: 22 px trophy glyph (`U+EA23`) tinted by level; no level label;
+  - generic: no trophy marker.
+- Text: title (20 px, white, `overflow: elide`) and description (14 px,
   `#b8b8c8`, word-wrapped, max two lines if `max-lines` is available in Slint
-  1.19; otherwise fixed-height with elide).
-- Right:
-  - trophy: 32 px trophy glyph (`U+EA23`) tinted by level, plus a level label
-    ("BRONZE", "PRATA", "OURO", "PLATINA");
-  - generic: no right-side marker.
+  1.19; otherwise fixed-height with elide). Trophy text starts at x=48 px, to
+  the right of the inline glyph; generic text starts at x=16 px.
 - Level colours: bronze `#cd7f32`, silver `#c0c0c0`, gold `#ffd700`, platinum
   `#9ad9ff`.
 
@@ -919,7 +920,8 @@ notification. Visual correctness and the toast card are M3.
 
 ### M3 — Slint presentation, icon subset, animation, sound, Wayland input behavior
 
-- `ToastCard`, `menu_visible` gating, level colours, labels, mirrored slide-in/out.
+- `ToastCard`, `menu_visible` gating, level colours, inline trophy glyph, mirrored
+  slide-in/out.
 - Bundled/installed WAV cue on presentation, best-effort and non-blocking (§8).
 - Canonical font source + script + regenerated subset (or documented fallback).
 - Passivity verification: pointer, touch (if available), keyboard, gamepad,
@@ -1023,11 +1025,13 @@ full test matrix below passes; idle CPU/RSS return to baseline after the toast.
 **Visual / font**
 - All user-facing UI strings are Brazilian Portuguese; code, comments and docs
   stay in English.
-- All four trophy levels show the correct colour and label (`BRONZE`, `PRATA`,
-  `OURO`, `PLATINA`); generic has no right-side marker.
+- All four trophy levels show the correct colour; no level label is rendered.
+  The trophy glyph is inline with the title; generic has no trophy marker.
 - Focused bottom-bar button shows its label (`INÍCIO`, `VOLUME`, `ENERGIA`,
   `FECHAR`) above the icon.
-- Placeholder icon and trophy glyph render from the generated subset.
+- The trophy glyph renders from the generated subset; the placeholder icon
+  block is currently commented out, but its `image` glyph codepoint is retained
+  in the subset for when it is re-enabled.
 - Re-run the subset verification: the generated cmap contains all six required
   codepoints and the output size is in the expected ~2 KB range.
 - Long title at the limit elides; long description wraps within the card.
