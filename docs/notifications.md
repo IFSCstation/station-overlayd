@@ -282,6 +282,11 @@ operation and never dismisses notifications:
 `Toggle` when `mode == Hidden` (including toast-only) → `last_visible`;
 otherwise → `Hidden`.
 
+The gamepad Guide button deliberately bypasses that generic toggle: it maps
+`Hidden` → `Show(Interactive)` and any visible mode → `Hide`. This keeps a
+gamepad summon interactive (and therefore grabbed) even if `last_visible` is
+`Hud`; IPC `toggle` keeps the `last_visible` behavior.
+
 ### Transition matrix (core, no display required)
 
 | situation | resulting commands |
@@ -993,7 +998,8 @@ full test matrix below passes; idle CPU/RSS return to baseline after the toast.
 - Keyboard typing goes to the focused app while the toast is visible.
 - Gamepad events reach the game during a toast (no `EVIOCGRAB`; verify with a
   game or a second evdev reader).
-- Summon combo opens the menu; pad navigation and grab work after opening.
+- Summon combo opens the interactive menu; pad navigation and grab work after
+  opening, even if `show hud` was used previously.
 - Pointer/keyboard behavior with the menu open over a toast is unchanged
   (menu is pad-only).
 

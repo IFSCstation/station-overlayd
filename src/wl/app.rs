@@ -387,6 +387,22 @@ impl App {
         Ok(())
     }
 
+    /// Gamepad Guide button: toggle the interactive menu.
+    ///
+    /// This deliberately does not use `Event::Toggle`, which restores
+    /// `last_visible` (possibly passive `Hud`). A gamepad summon must always
+    /// reach `Interactive` so `apply_menu()` takes the EVIOCGRAB.
+    pub(crate) fn handle_gamepad_summon(&mut self) {
+        match gamepad_summon_event(self.state.mode()) {
+            Event::Show(CoreMode::Interactive) => {
+                self.modules.activate("menu");
+                self.dispatch_core(Event::Show(CoreMode::Interactive));
+            }
+            Event::Hide => self.hide_menu(),
+            _ => unreachable!("gamepad_summon_event only returns Show/Hide"),
+        }
+    }
+
     /// Handle a normalized pad event: route through active module first (M4),
     /// then to the core state machine. When in Interactive mode and a module
     /// is active, the module gets first crack at the event.
@@ -1682,6 +1698,17 @@ fn local_clock_text() -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+/// Target for the gamepad Guide button. Unlike IPC `Toggle`, this never
+/// restores `last_visible`: hidden opens the interactive menu (and therefore
+/// takes the pad grab), any visible mode hides it.
+fn gamepad_summon_event(mode: CoreMode) -> Event {
+    if mode == CoreMode::Hidden {
+        Event::Show(CoreMode::Interactive)
+    } else {
+        Event::Hide
+    }
+}
+
 /// Map a normalized analog-stick value (−127..=127) to a discrete direction.
 /// Values inside the dead zone are treated as centered so small resting jitter
 /// does not move the focus.
@@ -1718,9 +1745,11 @@ fn logical_size_from_mode(
 #[cfg(test)]
 mod tests {
     use super::analog_direction;
+    use super::gamepad_summon_event;
     use super::local_clock_text;
     use super::logical_size_from_mode;
     use super::wl_output::Transform;
+    use crate::core::{Event, Mode};
 
     #[test]
     fn clock_text_is_hh_mm() {
@@ -1740,6 +1769,21 @@ mod tests {
         assert_eq!(analog_direction(-31), -1);
         assert_eq!(analog_direction(127), 1);
         assert_eq!(analog_direction(-127), -1);
+    }
+
+    #[test]
+    fn gamepad_summon_always_opens_interactive() {
+        assert_eq!(
+            gamepad_summon_event(Mode::Hidden),
+            Event::Show(Mode::Interactive)
+        );
+    }
+
+    #[test]
+    fn gamepad_summon_hides_any_visible_mode() {
+        for mode in [Mode::Hud, Mode::Interactive] {
+            assert_eq!(gamepad_summon_event(mode), Event::Hide);
+        }
     }
 
     #[test]

@@ -316,7 +316,7 @@ impl PadManager {
                                     .map(|s| s.summon.button(code, pressed))
                                     .unwrap_or(false);
                                 if fired {
-                                    app.handle_pad_event(core::Event::Toggle);
+                                    app.handle_gamepad_summon();
                                 } else {
                                     app.handle_pad_event(ev);
                                 }
