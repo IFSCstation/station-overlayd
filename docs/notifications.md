@@ -699,9 +699,36 @@ does no client-side validation; the daemon is the authority.
 
 Achievements-daemon integration options (documented in `README.md`):
 1. spawn `overlayd ctl trophy ...` (stable, simplest);
-2. write one JSON line to the socket and read `ok`, then close. Include a
-   `socat`/Python example and a warning about the one-command-per-connection
-   and read-timeout behavior.
+2. write one JSON line to the socket and read `ok`, then close.
+
+`station-achievementd` uses option 2. It sends a bronze trophy toast for every
+first unlock, copying the title and description from `achievements.toml`; its
+points are not graded into tiers or displayed yet:
+
+```sh
+printf '%s\n' 'notify {"kind":"trophy","level":"bronze","title":"Headcrab Killer","description":"Kill 50 headcrabs","id":"achievementd:alice:half-life:headcrab-killer"}' \
+  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/overlayd.sock"
+```
+
+```python
+import json, os, socket
+payload = {
+    "kind": "trophy",
+    "level": "bronze",
+    "title": "Headcrab Killer",
+    "description": "Kill 50 headcrabs",
+    "id": "achievementd:alice:half-life:headcrab-killer",
+}
+path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "overlayd.sock")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(0.25)
+    s.connect(path)
+    s.sendall(("notify " + json.dumps(payload) + "\n").encode())
+    print(s.recv(128).decode().strip())
+```
+
+Send exactly one command per connection and close after reading the response;
+extra lines are ignored, and the daemon's read/write timeout is about 250 ms.
 
 ---
 

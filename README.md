@@ -36,3 +36,16 @@ overlayd ctl send '{"kind":"trophy","level":"platinum","title":"Master","descrip
 `--icon` is accepted but the POC renders a placeholder instead of loading the path.
 
 The daemon listens on `$XDG_RUNTIME_DIR/overlayd.sock`, accepting one bounded command per connection. To customize the sound, replace `notification.wav` next to the executable or `/usr/share/overlayd/notification.wav`with a valid WAV and restart the daemon. See `docs/notifications.md` for the full protocol, queue rules, and lifecycle details.
+
+## Achievementd integration
+
+`station-achievementd` sends a first-time unlock directly to the socket above:
+
+```text
+notify {"kind":"trophy","level":"bronze","title":"Headcrab Killer","description":"Kill 50 headcrabs","id":"achievementd:<user>:<game>:<trophy>"}
+```
+
+The title and description are copied from achievementd's `achievements.toml`.
+The `bronze` level is temporary: achievementd has points, not trophy tiers, so
+no points-to-level grading is implemented yet. The notification is best-effort;
+achievementd logs failures if overlayd is not running and continues normally.
