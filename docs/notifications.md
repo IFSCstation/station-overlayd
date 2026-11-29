@@ -739,7 +739,7 @@ Layout: 380×96 px card, top-right, rounded 10 px, background `#1e1e24f2`.
   1.19; otherwise fixed-height with elide).
 - Right:
   - trophy: 32 px trophy glyph (`U+EA23`) tinted by level, plus a level label
-    ("BRONZE", "SILVER", "GOLD", "PLATINUM");
+    ("BRONZE", "PRATA", "OURO", "PLATINA");
   - generic: no right-side marker.
 - Level colours: bronze `#cd7f32`, silver `#c0c0c0`, gold `#ffd700`, platinum
   `#9ad9ff`.
@@ -1021,8 +1021,10 @@ full test matrix below passes; idle CPU/RSS return to baseline after the toast.
 - Toast-only paints no dim, clock or bottom bar.
 
 **Visual / font**
-- All four trophy levels show the correct colour and label; generic shows the
-  notification glyph.
+- All user-facing UI strings are Brazilian Portuguese; code, comments and docs
+  stay in English.
+- All four trophy levels show the correct colour and label (`BRONZE`, `PRATA`,
+  `OURO`, `PLATINA`); generic has no right-side marker.
 - Placeholder icon and trophy glyph render from the generated subset.
 - Re-run the subset verification: the generated cmap contains all six required
   codepoints and the output size is in the expected ~2 KB range.
