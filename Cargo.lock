@@ -2782,6 +2782,7 @@ dependencies = [
  "fontique",
  "nix 0.31.3",
  "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "smithay-client-toolkit",

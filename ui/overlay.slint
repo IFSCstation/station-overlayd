@@ -4,14 +4,15 @@
 //
 // Two fonts are embedded:
 //   - Roboto-Regular: UI text font (default-font-family)
-//   - MaterialSymbolsRounded: subsetted icon font (home, speaker/volume, close)
-//     used by the bottom bar buttons.
+//   - MaterialSymbolsRounded: generated subset (bottom-bar icons plus the
+//     notification/trophy glyphs in notify.slint).
 //
 // Note: Slint parses 8-hex-digit colors as #RRGGBBAA, so #000000cc is
 // transparent black (alpha 0xcc ≈ 80%).
 
 import "fonts/Roboto-Regular.ttf";
 import "fonts/MaterialSymbolsRounded.ttf";
+import { ToastCard } from "notify.slint";
 
 export component Overlay inherits Window {
     // Index of the currently focused bottom-bar button
@@ -40,12 +41,33 @@ export component Overlay inherits Window {
     // when hidden so the next show re-animates.
     in-out property <bool> show_animation: false;
 
+    // Menu chrome (dim background, clock, bottom bar, submenus) is visible
+    // only when the menu itself is shown. A toast-only surface stays
+    // transparent apart from the card.
+    in-out property <bool> menu_visible: false;
+
+    // Notification toast card (docs/notifications.md §8).
+    in-out property <bool> toast_visible: false;
+    // 0 = generic, 1 = trophy.
+    in-out property <int> toast_kind: 0;
+    // 0 = bronze, 1 = silver, 2 = gold, 3 = platinum.
+    in-out property <int> toast_level: 0;
+    in-out property <string> toast_title: "";
+    in-out property <string> toast_description: "";
+
+    // Slide position driven by Rust every ~16 ms: 0 = fully on-screen,
+    // 1 = fully off-screen to the right. Slint's own `animate` is deliberately
+    // NOT used: its clock depends on `update_timers_and_animations()`, and a
+    // normal redraw waits for `wl_surface.frame`, both of which KWin can starve.
+    in-out property <float> toast_slide: 1;
+
     // Full-screen background; transparent where nothing is painted so the
     // desktop shows through (shm buffer starts zeroed = transparent).
     background: transparent;
     default-font-family: "Roboto";
 
     Rectangle {
+        visible: menu_visible;
         width: parent.width;
         height: parent.height;
         background: #000000cc;
@@ -54,6 +76,7 @@ export component Overlay inherits Window {
     // Clock in the top-right corner. The text is set from Rust and refreshed
     // once per minute (the timer polls every second).
     Text {
+        visible: menu_visible;
         x: 0;
         y: 16px;
         width: parent.width - 24px;
@@ -69,6 +92,7 @@ export component Overlay inherits Window {
     // Bottom padding keeps the buttons clear of the screen's bottom edge.
     // Leans up from below the screen edge when the overlay is invoked.
     Rectangle {
+        visible: menu_visible;
         width: parent.width;
         height: 96px;
         // Off-screen (below the bottom edge) until the entrance animation runs.
@@ -189,7 +213,7 @@ export component Overlay inherits Window {
     // Speaker / volume submenu: a small window on top of the speaker button
     // (button index 1). Shows a volume slider navigable with left/right.
     Rectangle {
-        visible: speaker_submenu_open && focused_button == 1;
+        visible: menu_visible && speaker_submenu_open && focused_button == 1;
         // Speaker button top is at parent.height - 96px + 16px = parent.height - 80px.
         // Place the submenu just above it, centered on the button.
         x: parent.width / 2 - 70px;
@@ -243,7 +267,7 @@ export component Overlay inherits Window {
     // centered on the power button (index 2). Up/down selects, BTN_SOUTH
     // confirms the shutdown/reboot action.
     Rectangle {
-        visible: power_submenu_open && focused_button == 2;
+        visible: menu_visible && power_submenu_open && focused_button == 2;
         // Power button center sits 40px right of the bar center; the window
         // is 140px wide, so x = center + 40 - 70 = center - 30.
         x: parent.width / 2 - 30px;
@@ -306,5 +330,17 @@ export component Overlay inherits Window {
                 vertical-alignment: center;
             }
         }
+    }
+
+    // Toast card: top-right, below the clock when the menu is open. `x` is
+    // computed from `toast_slide` (0 = on-screen, 1 = 428 px off the right
+    // edge); Rust drives that property so the motion is frame-independent.
+    ToastCard {
+        x: parent.width - 380px - 24px + toast_slide * 428px;
+        y: menu_visible ? 64px : 24px;
+        kind: toast_kind;
+        level: toast_level;
+        title: toast_title;
+        description: toast_description;
     }
 }

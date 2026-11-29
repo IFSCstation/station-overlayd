@@ -1,32 +1,129 @@
-// Notification module UI (M4). Shows a temporary notification message.
+// Notification toast card (docs/notifications.md §8).
+//
+// Rendered inside the single Overlay root. The glyphs come from the
+// reproducible Material Symbols Rounded subset (trophy / notifications /
+// image) plus the existing bottom-bar icons.
 
 import "fonts/Roboto-Regular.ttf";
+import "fonts/MaterialSymbolsRounded.ttf";
 
-export component NotifyWindow inherits Window {
-    background: transparent;
-    default-font-family: "Roboto";
+export component ToastCard inherits Rectangle {
+    width: 380px;
+    height: 96px;
+    border-radius: 10px;
+    background: #1e1e24f2;
 
-    in property <string> notify_text: "";
+    // 0 = generic, 1 = trophy.
+    in property <int> kind: 0;
+    // 0 = bronze, 1 = silver, 2 = gold, 3 = platinum (trophy only).
+    in property <int> level: 0;
+    in property <string> title: "";
+    in property <string> description: "";
 
+    // Placeholder source/game icon. `icon` from IPC is notification-specific
+    // artwork and is deliberately never loaded in the POC.
     Rectangle {
-        width: 400px;
-        height: 80px;
-        x: parent.width / 2 - 200px;
-        y: parent.height - 120px;
-        background: #d9101018;
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: #5ac8fa;
+        x: 16px;
+        y: 16px;
+        width: 64px;
+        height: 64px;
+        border-radius: 14px;
+        background: #2b2b33;
 
         Text {
-            text: root.notify_text;
-            font-family: "Roboto";
-            font-size: 16px;
-            color: #ffffff;
-            x: 16px;
-            y: parent.height / 2 - self.height - 2px;
-            width: parent.width - 32px;
+            text: "\u{e3f4}"; // image
+            font-family: "Material Symbols Rounded";
+            font-size: 32px;
+            color: #b8b8c8;
+            width: parent.width;
+            height: parent.height;
             horizontal-alignment: center;
+            vertical-alignment: center;
         }
+    }
+
+    Text {
+        x: 96px;
+        y: 16px;
+        width: 190px;
+        height: 30px;
+        text: title;
+        font-family: "Roboto";
+        font-size: 20px;
+        color: #ffffff;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: 96px;
+        y: 48px;
+        width: 190px;
+        height: 36px;
+        text: description;
+        font-family: "Roboto";
+        font-size: 14px;
+        color: #b8b8c8;
+        wrap: word-wrap;
+        overflow: clip;
+        vertical-alignment: top;
+    }
+
+    // Trophy glyph, tinted by level.
+    Text {
+        visible: kind == 1;
+        x: 306px;
+        y: 16px;
+        width: 60px;
+        height: 44px;
+        text: "\u{ea23}"; // emoji_events
+        font-family: "Material Symbols Rounded";
+        font-size: 32px;
+        color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Text {
+        visible: kind == 1;
+        x: 296px;
+        y: 62px;
+        width: 80px;
+        height: 18px;
+        text: level == 0 ? "BRONZE" : level == 1 ? "SILVER" : level == 2 ? "GOLD" : "PLATINUM";
+        font-family: "Roboto";
+        font-size: 10px;
+        color: level == 0 ? #cd7f32 : level == 1 ? #c0c0c0 : level == 2 ? #ffd700 : #9ad9ff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Generic notification bell.
+    Text {
+        visible: kind == 0;
+        x: 306px;
+        y: 16px;
+        width: 60px;
+        height: 44px;
+        text: "\u{e7f5}"; // notifications
+        font-family: "Material Symbols Rounded";
+        font-size: 30px;
+        color: #5ac8fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Text {
+        visible: kind == 0;
+        x: 296px;
+        y: 62px;
+        width: 80px;
+        height: 18px;
+        text: "NOTIFICATION";
+        font-family: "Roboto";
+        font-size: 9px;
+        color: #5ac8fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }

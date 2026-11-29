@@ -3,7 +3,7 @@ name = "overlayd"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight Wayland overlay daemon"
-license = "MIT"
+license = "Apache-2.0"
 build = "build.rs"
 
 # Single crate, modules split by directory (PLAN.md §Crate layout).
@@ -14,7 +14,6 @@ default = []
 # Compiled-in modules are gated by Cargo features as they land.
 # You only pay for what you ship (PLAN.md §6).
 mod-menu = []
-mod-notify = []
 
 [dependencies]
 # Pinned exactly: Slint's platform API and feature names change between
@@ -52,6 +51,7 @@ evdev = { version = "=0.13.2", default-features = false }
 nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
 # Config file (M5): TOML via serde + toml, home dir via dirs-next.
 serde = { version = "1.0.225", features = ["derive"] }
+serde_json = "1.0"
 toml = { version = "0.8.23", default-features = false, features = ["parse", "display"] }
 dirs-next = { version = "=2.0.0", default-features = false }
 

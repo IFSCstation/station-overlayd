@@ -110,7 +110,9 @@ trait Module {
 }
 ```
 
-- Modules are compiled in and gated by Cargo features (`mod-menu`, `mod-perf-hud`, `mod-notify`). You only pay for what you ship.
+- Modules are compiled in and gated by Cargo features (`mod-menu`, and later
+  `mod-perf-hud`). Notifications are a global `App` subsystem, not a module
+  (see `docs/notifications.md`). You only pay for what you ship.
 - Each module owns a `.slint` component plus a Rust struct. The core routes events to the topmost active module.
 - No dynamic plugin loading (dlopen). IPC covers out-of-process extension.
 

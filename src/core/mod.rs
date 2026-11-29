@@ -1,22 +1,22 @@
-//! Platform-independent core (PLAN.md §1): the three-state machine and the
-//! `Event`/`Command` types that cross the platform boundary.
+//! Platform-independent core (PLAN.md §1): the menu state machine, the
+//! notification visibility flag, and the `Event`/`Command` types that cross
+//! the platform boundary.
 //!
 //! This module must stay free of Wayland, evdev and Slint dependencies so it
 //! can be unit-tested on any desktop.
 //!
-//! The whole `Event`/`Command` surface is covered by the unit tests below;
-//! the shipped binary only reaches a subset until M1 (IPC) and M2 (pads)
-//! feed the remaining events, so don't flag those variants as dead code.
-#![allow(dead_code)]
+//! Menu mode (`Hidden | Hud | Interactive`) and notification visibility are
+//! independent dimensions. The layer surface is needed whenever either one
+//! requires it (docs/notifications.md §4).
 
-/// Visibility mode of the overlay.
+/// Visibility mode of the overlay menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// No surface, no buffers, no pad grab: ~0% CPU (PLAN.md §1).
+    /// No menu; the surface may still exist for a visible notification.
     Hidden,
     /// Passive, click-through surface (FPS counter, ...).
     Hud,
-    /// Full menu: keyboard interactivity + gamepads grabbed.
+    /// Full menu: gamepads grabbed.
     Interactive,
 }
 
@@ -39,14 +39,17 @@ pub enum PadEventKind {
 }
 
 /// IPC message from the unix socket (M1, PLAN.md §5).
+///
+/// Kept as part of the platform-facing event vocabulary: `App` translates the
+/// richer `ipc::IpcMsg` into `Event::Show/Hide/Toggle`, but the core still
+/// accepts these aliases (and covers them in its transition tests).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcMsg {
     ShowMenu,
     ShowHud,
     Hide,
     Toggle,
-    /// Fire-and-forget notification text (handled by the notify module, M4).
-    Notify,
     /// Shut down the daemon (platform-level, not a core command).
     Quit,
 }
@@ -56,36 +59,43 @@ pub enum IpcMsg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Pad(PadEvent),
+    #[allow(dead_code)]
     Ipc(IpcMsg),
     /// Periodic tick (timers, animation frames).
+    #[allow(dead_code)]
     Tick,
     /// The layer surface received its first configure.
+    #[allow(dead_code)]
     SurfaceConfigured,
     /// IPC `toggle`: switch between Hidden and the last visible mode.
     Toggle,
     /// IPC `show menu` / `show hud`.
     Show(Mode),
-    /// IPC `hide`.
+    /// Menu hide. It does not clear notifications; explicit IPC `hide` does.
     Hide,
+    /// Whether a notification is currently visible.
+    NotificationVisible(bool),
 }
 
 /// What the platform layer must do in response to events (PLAN.md §1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Show(Mode),
-    Hide,
-    /// Grab (or release) the gamepads with `EVIOCGRAB` (M3).
-    GrabPads(bool),
-    /// Schedule a redraw.
-    Redraw,
+    /// Ensure the Wayland surface and Slint window exist.
+    ShowSurface,
+    /// Destroy the surface and buffers; neither menu nor toast needs them.
+    HideSurface,
+    /// Apply menu chrome, submenus, focus and pad grabbing for this mode.
+    ApplyMenu(Mode),
 }
 
-/// The Hidden ⇄ Hud ⇄ Interactive state machine.
+/// The menu state machine plus the independent notification flag.
 #[derive(Debug)]
 pub struct State {
     mode: Mode,
     /// Mode to return to on `toggle` while hidden.
     last_visible: Mode,
+    /// A notification is currently visible.
+    notification: bool,
 }
 
 impl State {
@@ -93,6 +103,7 @@ impl State {
         Self {
             mode: Mode::Hidden,
             last_visible: Mode::Hud,
+            notification: false,
         }
     }
 
@@ -100,43 +111,68 @@ impl State {
         self.mode
     }
 
+    pub const fn notification_visible(&self) -> bool {
+        self.notification
+    }
+
+    /// Mode restored by `toggle` when the menu is currently hidden.
+    pub const fn last_visible(&self) -> Mode {
+        self.last_visible
+    }
+
+    /// The surface must exist while the menu is visible *or* a notification is
+    /// visible.
+    pub const fn surface_needed(&self) -> bool {
+        !matches!(self.mode, Mode::Hidden) || self.notification
+    }
+
     /// Feed one event; returns the commands the platform layer must execute.
     /// Transitions are idempotent: repeating the current state yields no work.
     pub fn handle(&mut self, ev: &Event) -> Vec<Command> {
+        let old_needed = self.surface_needed();
+
         let target = match ev {
-            Event::Show(m) => Some(*m),
-            Event::Hide => Some(Mode::Hidden),
-            Event::Toggle => Some(if self.mode == Mode::Hidden {
+            Event::Show(mode) => Some(*mode),
+            Event::Hide | Event::Ipc(IpcMsg::Hide) => Some(Mode::Hidden),
+            Event::Toggle | Event::Ipc(IpcMsg::Toggle) => Some(if self.mode == Mode::Hidden {
                 self.last_visible
             } else {
                 Mode::Hidden
             }),
             Event::Ipc(IpcMsg::ShowMenu) => Some(Mode::Interactive),
             Event::Ipc(IpcMsg::ShowHud) => Some(Mode::Hud),
-            Event::Ipc(IpcMsg::Hide) => Some(Mode::Hidden),
-            Event::Ipc(IpcMsg::Toggle) => Some(if self.mode == Mode::Hidden {
-                self.last_visible
-            } else {
-                Mode::Hidden
-            }),
-            // Notify and Quit are handled at the platform layer, not core.
-            Event::Ipc(IpcMsg::Notify | IpcMsg::Quit) => None,
+            // Quit is handled at the platform layer, not core.
+            Event::Ipc(IpcMsg::Quit) => None,
+            Event::NotificationVisible(visible) => {
+                self.notification = *visible;
+                None
+            }
             Event::Tick | Event::SurfaceConfigured | Event::Pad(_) => None,
         };
-        let Some(target) = target else {
-            return Vec::new();
-        };
-        if target == self.mode {
-            return Vec::new();
+
+        let mut menu_changed = false;
+        if let Some(target) = target {
+            if target != self.mode {
+                if target != Mode::Hidden {
+                    self.last_visible = target;
+                }
+                self.mode = target;
+                menu_changed = true;
+            }
         }
-        if target != Mode::Hidden {
-            self.last_visible = target;
+
+        let new_needed = self.surface_needed();
+        let mut commands = Vec::new();
+        if !old_needed && new_needed {
+            commands.push(Command::ShowSurface);
         }
-        self.mode = target;
-        match target {
-            Mode::Hidden => vec![Command::Hide],
-            visible => vec![Command::Show(visible)],
+        if menu_changed {
+            commands.push(Command::ApplyMenu(self.mode));
         }
+        if old_needed && !new_needed {
+            commands.push(Command::HideSurface);
+        }
+        commands
     }
 }
 
@@ -150,24 +186,35 @@ impl Default for State {
 mod tests {
     use super::*;
 
-    #[test]
-    fn starts_hidden() {
-        assert_eq!(State::new().mode(), Mode::Hidden);
+    fn show_notification(s: &mut State) {
+        assert_eq!(
+            s.handle(&Event::NotificationVisible(true)),
+            vec![Command::ShowSurface]
+        );
     }
 
     #[test]
-    fn show_hide() {
+    fn starts_hidden_without_notification() {
+        let s = State::new();
+        assert_eq!(s.mode(), Mode::Hidden);
+        assert!(!s.notification_visible());
+        assert!(!s.surface_needed());
+    }
+
+    #[test]
+    fn show_hide_menu() {
         let mut s = State::new();
         assert_eq!(
             s.handle(&Event::Show(Mode::Interactive)),
-            vec![Command::Show(Mode::Interactive)]
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Interactive)]
         );
         assert_eq!(s.mode(), Mode::Interactive);
-        // Idempotent: showing the current mode is a no-op.
         assert_eq!(s.handle(&Event::Show(Mode::Interactive)), vec![]);
-        assert_eq!(s.handle(&Event::Hide), vec![Command::Hide]);
+        assert_eq!(
+            s.handle(&Event::Hide),
+            vec![Command::ApplyMenu(Mode::Hidden), Command::HideSurface]
+        );
         assert_eq!(s.mode(), Mode::Hidden);
-        // Hiding while hidden is a no-op.
         assert_eq!(s.handle(&Event::Hide), vec![]);
     }
 
@@ -175,19 +222,20 @@ mod tests {
     fn toggle_returns_to_last_visible_mode() {
         let mut s = State::new();
         s.handle(&Event::Show(Mode::Interactive));
-        assert_eq!(s.handle(&Event::Toggle), vec![Command::Hide]);
-        assert_eq!(s.mode(), Mode::Hidden);
         assert_eq!(
             s.handle(&Event::Toggle),
-            vec![Command::Show(Mode::Interactive)]
+            vec![Command::ApplyMenu(Mode::Hidden), Command::HideSurface]
         );
-
+        assert_eq!(
+            s.handle(&Event::Toggle),
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Interactive)]
+        );
         s.handle(&Event::Hide);
         s.handle(&Event::Show(Mode::Hud));
-        s.handle(&Event::Toggle); // back to hidden
+        s.handle(&Event::Toggle);
         assert_eq!(
             s.handle(&Event::Toggle),
-            vec![Command::Show(Mode::Hud)],
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Hud)],
             "toggle must return to the most recent visible mode"
         );
     }
@@ -198,9 +246,100 @@ mod tests {
         s.handle(&Event::Show(Mode::Hud));
         assert_eq!(
             s.handle(&Event::Show(Mode::Interactive)),
-            vec![Command::Show(Mode::Interactive)]
+            vec![Command::ApplyMenu(Mode::Interactive)]
         );
         assert_eq!(s.mode(), Mode::Interactive);
+    }
+
+    #[test]
+    fn notification_starts_surface_when_hidden() {
+        let mut s = State::new();
+        show_notification(&mut s);
+        assert_eq!(s.mode(), Mode::Hidden);
+        assert!(s.notification_visible());
+        assert!(s.surface_needed());
+        // Repeating the same notification state is a no-op.
+        assert_eq!(s.handle(&Event::NotificationVisible(true)), vec![]);
+    }
+
+    #[test]
+    fn notification_does_not_change_menu_state() {
+        let mut s = State::new();
+        s.handle(&Event::Show(Mode::Hud));
+        assert_eq!(s.handle(&Event::NotificationVisible(true)), vec![]);
+        assert_eq!(s.mode(), Mode::Hud);
+        assert_eq!(s.handle(&Event::NotificationVisible(false)), vec![]);
+        assert_eq!(s.mode(), Mode::Hud);
+        assert!(s.surface_needed());
+    }
+
+    #[test]
+    fn notification_expiry_hides_only_when_menu_hidden() {
+        let mut s = State::new();
+        show_notification(&mut s);
+        assert_eq!(
+            s.handle(&Event::NotificationVisible(false)),
+            vec![Command::HideSurface]
+        );
+
+        let mut s = State::new();
+        s.handle(&Event::Show(Mode::Interactive));
+        s.handle(&Event::NotificationVisible(true));
+        assert_eq!(s.handle(&Event::NotificationVisible(false)), vec![]);
+        assert!(s.surface_needed());
+    }
+
+    #[test]
+    fn menu_open_and_close_around_notification() {
+        let mut s = State::new();
+        show_notification(&mut s);
+        assert_eq!(
+            s.handle(&Event::Show(Mode::Interactive)),
+            vec![Command::ApplyMenu(Mode::Interactive)]
+        );
+        // Menu close keeps the toast and its surface.
+        assert_eq!(
+            s.handle(&Event::Hide),
+            vec![Command::ApplyMenu(Mode::Hidden)]
+        );
+        assert!(s.surface_needed());
+        assert_eq!(
+            s.handle(&Event::NotificationVisible(false)),
+            vec![Command::HideSurface]
+        );
+    }
+
+    #[test]
+    fn toggle_with_toast_only_opens_menu() {
+        let mut s = State::new();
+        s.handle(&Event::Show(Mode::Hud));
+        s.handle(&Event::Hide);
+        show_notification(&mut s);
+        assert_eq!(
+            s.handle(&Event::Toggle),
+            vec![Command::ApplyMenu(Mode::Hud)]
+        );
+        assert!(s.notification_visible());
+    }
+
+    #[test]
+    fn menu_hide_with_toast_is_not_a_no_op_on_the_menu() {
+        let mut s = State::new();
+        s.handle(&Event::Show(Mode::Hud));
+        s.handle(&Event::NotificationVisible(true));
+        assert_eq!(
+            s.handle(&Event::Hide),
+            vec![Command::ApplyMenu(Mode::Hidden)]
+        );
+        assert!(s.notification_visible());
+    }
+
+    #[test]
+    fn hide_when_already_hidden_is_a_no_op_even_with_toast() {
+        let mut s = State::new();
+        show_notification(&mut s);
+        assert_eq!(s.handle(&Event::Hide), vec![]);
+        assert!(s.notification_visible());
     }
 
     #[test]
@@ -213,12 +352,10 @@ mod tests {
                 device_index: 0,
                 kind: PadEventKind::ButtonPressed(0),
             }),
-            Event::Ipc(IpcMsg::Notify),
             Event::Ipc(IpcMsg::Quit),
         ] {
             assert_eq!(s.handle(&ev), vec![]);
         }
-        assert_eq!(s.mode(), Mode::Hidden);
     }
 
     #[test]
@@ -226,19 +363,35 @@ mod tests {
         let mut s = State::new();
         assert_eq!(
             s.handle(&Event::Ipc(IpcMsg::ShowMenu)),
-            vec![Command::Show(Mode::Interactive)]
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Interactive)]
         );
-        assert_eq!(s.mode(), Mode::Interactive);
         assert_eq!(
             s.handle(&Event::Ipc(IpcMsg::ShowHud)),
-            vec![Command::Show(Mode::Hud)]
+            vec![Command::ApplyMenu(Mode::Hud)]
         );
-        assert_eq!(s.mode(), Mode::Hud);
-        assert_eq!(s.handle(&Event::Ipc(IpcMsg::Toggle)), vec![Command::Hide]);
-        assert_eq!(s.mode(), Mode::Hidden);
         assert_eq!(
             s.handle(&Event::Ipc(IpcMsg::Toggle)),
-            vec![Command::Show(Mode::Hud)]
+            vec![Command::ApplyMenu(Mode::Hidden), Command::HideSurface]
+        );
+        assert_eq!(
+            s.handle(&Event::Ipc(IpcMsg::Toggle)),
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Hud)]
+        );
+        assert_eq!(
+            s.handle(&Event::Ipc(IpcMsg::Hide)),
+            vec![Command::ApplyMenu(Mode::Hidden), Command::HideSurface]
+        );
+    }
+
+    #[test]
+    fn last_visible_never_becomes_hidden() {
+        let mut s = State::new();
+        s.handle(&Event::Show(Mode::Hud));
+        s.handle(&Event::Hide);
+        // Toggle after hiding returns to Hud, not Hidden.
+        assert_eq!(
+            s.handle(&Event::Toggle),
+            vec![Command::ShowSurface, Command::ApplyMenu(Mode::Hud)]
         );
     }
 }

@@ -1,1 +1,3 @@
 /target
+# Canonical font cache is fetched and verified by ui/fonts/subset-icons.sh.
+ui/fonts/source/*.ttf

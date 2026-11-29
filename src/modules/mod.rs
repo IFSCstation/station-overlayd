@@ -1,6 +1,6 @@
 //! Compiled-in overlay modules (M4, PLAN.md §6).
 //!
-//! Modules are gated by Cargo features (`mod-menu`, `mod-notify`). Each
+//! Modules are gated by a Cargo feature (`mod-menu`). Each
 //! module owns a Rust struct implementing `Module`. The core routes events
 //! to the topmost active module and shows its Slint UI.
 //!
@@ -11,8 +11,6 @@ use crate::core::Event;
 
 #[cfg(feature = "mod-menu")]
 pub mod menu;
-#[cfg(feature = "mod-notify")]
-pub mod notify;
 
 /// Command a module can request the core to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,7 +40,7 @@ pub enum Handled {
 
 /// A compiled-in overlay module.
 pub trait Module {
-    /// Static module identifier (e.g. "menu", "notify").
+    /// Static module identifier (e.g. "menu").
     fn id(&self) -> &'static str;
 
     /// Handle an event. Returns whether it was consumed and any command
@@ -116,12 +114,10 @@ impl Default for ModuleRegistry {
     }
 }
 
-#[cfg(any(feature = "mod-menu", feature = "mod-notify"))]
+#[cfg(feature = "mod-menu")]
 pub(crate) fn register_modules(reg: &mut ModuleRegistry) {
     #[cfg(feature = "mod-menu")]
     reg.register(Box::new(crate::modules::menu::MenuModule::new()));
-    #[cfg(feature = "mod-notify")]
-    reg.register(Box::new(crate::modules::notify::NotifyModule::new()));
 }
 
 #[cfg(test)]

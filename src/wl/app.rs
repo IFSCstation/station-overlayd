@@ -7,7 +7,7 @@
 
 use std::error::Error;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::platform::Key;
 use slint::platform::WindowAdapter;
@@ -36,10 +36,46 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use crate::audio;
 use crate::core::{self, Command, Event, Mode as CoreMode};
 use crate::ipc;
+use crate::notify::{self, Change, Notification};
 use crate::power;
 use crate::wl::platform::{Argb8888, OverlayWindow};
 use calloop::generic::Generic;
 use calloop::{Interest, Mode, PostAction};
+
+/// Guard against *premature surface teardown*: the toast slides over 15 steps
+/// (≈250 ms at 60 Hz) and the surface must not be destroyed until the final
+/// frame has been committed. A calloop timer advances the position and forces
+/// a buffer commit every step, so neither Slint's animation clock nor sparse
+/// `wl_surface.frame` callbacks can collapse the motion into one jump.
+const TOAST_SLIDE_STEPS: u32 = 15;
+const TOAST_SLIDE_STEP: Duration = Duration::from_millis(16);
+/// Safety net for a surface that never becomes configurable.
+const TOAST_SLIDE_FALLBACK: Duration = Duration::from_millis(2000);
+
+/// What to do when a slide finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastSlideEnd {
+    /// Just stop at the final position (used by the entrance slide).
+    None,
+    /// Hide the surface after the card has left the screen.
+    HideSurface,
+    /// Present the notification already promoted in `Center`. This gives every
+    /// queued item its own exit and entrance animation.
+    PromoteNext,
+}
+
+/// One in-flight toast slide. `from`/`to` are positions in 0..=1 where 0 is
+/// fully on-screen and 1 is fully off the right edge.
+struct ToastSlide {
+    from: f32,
+    to: f32,
+    /// How many steps have been committed since the slide started.
+    step: u32,
+    /// Wall-clock deadline guard; the visual steps are timer-driven.
+    started: Instant,
+    /// Completion action, applied on the last committed frame.
+    end: ToastSlideEnd,
+}
 
 pub struct App {
     // sctk state. Kept alive for M1, which destroys and recreates the
@@ -111,6 +147,28 @@ pub struct App {
     power_submenu_open: bool,
     /// Selected power entry: 0 = shutdown, 1 = reboot.
     power_selection: i32,
+    /// Visible + pending notifications (docs/notifications.md §3).
+    notifications: notify::Center,
+    /// Best-effort audible cue when a toast is presented.
+    sound: audio::NotificationSound,
+    /// calloop timer registration for the visible notification's expiry.
+    notify_timer: Option<RegistrationToken>,
+    /// Generation guard so a stale timer callback cannot expire a newer toast.
+    notify_generation: u64,
+    /// True while the toast card is logically on screen.
+    toast_visible: bool,
+    /// Guards the one-shot reveal timers and in-flight slides against a
+    /// replacement.
+    toast_generation: u64,
+    /// Current slide position: 0 = on-screen, 1 = off-screen right.
+    toast_progress: f32,
+    /// The in-flight slide, if any.
+    toast_slide: Option<ToastSlide>,
+    /// calloop repeating timer that advances and commits `toast_progress`.
+    toast_slide_timer: Option<RegistrationToken>,
+    /// The surface was created for a menu show and has not run its entrance
+    /// animation yet.
+    menu_entrance_pending: bool,
 }
 
 /// Connect, bind protocols, install the Slint platform, bind the IPC socket
@@ -181,12 +239,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         volume_level: 50,
         power_submenu_open: false,
         power_selection: 0,
+        notifications: notify::Center::new(),
+        sound: audio::NotificationSound::new(),
+        notify_timer: None,
+        notify_generation: 0,
+        toast_visible: false,
+        toast_generation: 0,
+        toast_progress: 1.0,
+        toast_slide: None,
+        toast_slide_timer: None,
+        menu_entrance_pending: false,
     };
 
     app.sync_slint_timer();
 
     // --- Register compiled-in modules (M4) -------------------------------
-    #[cfg(any(feature = "mod-menu", feature = "mod-notify"))]
+    #[cfg(feature = "mod-menu")]
     crate::modules::register_modules(&mut app.modules);
 
     // --- IPC source: accept connections, read lines, dispatch commands -----
@@ -250,6 +318,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Timer::from_duration(Duration::from_secs(1)),
         move |_, _, app: &mut App| {
             app.update_clock();
+            app.sound.reap();
             TimeoutAction::ToDuration(Duration::from_secs(1))
         },
     )?;
@@ -263,34 +332,45 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 }
 
 impl App {
-    /// Handle an IPC message: route state changes to the core state machine,
-    /// handle platform-level actions directly.
-    pub(crate) fn handle_ipc(&mut self, msg: ipc::IpcMsg) {
+    /// Handle an IPC message: route menu changes to the core state machine,
+    /// notifications through the queue, and platform-level actions directly.
+    ///
+    /// Returns `Err` only when a notification was accepted by the queue but
+    /// could not be given a working expiry timer; the caller then responds
+    /// `err ...` (docs/notifications.md §7).
+    pub(crate) fn handle_ipc(&mut self, msg: ipc::IpcMsg) -> Result<(), String> {
         match msg {
-            ipc::IpcMsg::ShowMenu
-            | ipc::IpcMsg::ShowHud
-            | ipc::IpcMsg::Hide
-            | ipc::IpcMsg::Toggle => {
-                let ev = match msg {
-                    ipc::IpcMsg::ShowMenu => {
-                        // Activate the menu module if compiled in.
-                        self.modules.activate("menu");
-                        Event::Ipc(core::IpcMsg::ShowMenu)
-                    }
-                    ipc::IpcMsg::ShowHud => Event::Ipc(core::IpcMsg::ShowHud),
-                    ipc::IpcMsg::Hide => Event::Ipc(core::IpcMsg::Hide),
-                    ipc::IpcMsg::Toggle => Event::Ipc(core::IpcMsg::Toggle),
-                    _ => unreachable!(),
-                };
-                self.dispatch_core(ev);
+            ipc::IpcMsg::ShowMenu => {
+                self.modules.activate("menu");
+                self.dispatch_core(Event::Show(core::Mode::Interactive));
             }
-            ipc::IpcMsg::Notify(_text) => {
-                // Handled by the notify module (M4). For now just ack.
+            ipc::IpcMsg::ShowHud => {
+                self.dispatch_core(Event::Show(core::Mode::Hud));
+            }
+            ipc::IpcMsg::Hide => {
+                // Explicit hide clears notifications and the menu.
+                self.hide_overlay();
+            }
+            ipc::IpcMsg::Toggle => {
+                // Toggle from a toast-only Hidden state may open the menu
+                // again; make sure its module is active before applying it.
+                let opening = self.state.mode() == core::Mode::Hidden;
+                if opening && self.state.last_visible() == core::Mode::Interactive {
+                    self.modules.activate("menu");
+                }
+                self.dispatch_core(Event::Toggle);
+                if !opening {
+                    self.modules.deactivate();
+                }
+            }
+            ipc::IpcMsg::Notify(notification) => {
+                self.push_notification(notification)?;
             }
             ipc::IpcMsg::Quit => {
                 self.signal.stop();
             }
         }
+        Ok(())
     }
 
     /// Handle a normalized pad event: route through active module first (M4),
@@ -330,16 +410,16 @@ impl App {
                             } else {
                                 value
                             };
-                            if let Some(pressed) = self.pad_manager.check_axis_transition(
-                                pad.device_index,
-                                code,
-                                dir,
-                            ) {
+                            if let Some(pressed) =
+                                self.pad_manager
+                                    .check_axis_transition(pad.device_index, code, dir)
+                            {
                                 if pressed && dir != 0 {
                                     self.power_selection = if dir < 0 { 0 } else { 1 };
-                                    let _ = self.ui.as_ref().map(|u| {
-                                        u.set_power_selection(self.power_selection)
-                                    });
+                                    let _ = self
+                                        .ui
+                                        .as_ref()
+                                        .map(|u| u.set_power_selection(self.power_selection));
                                     self.request_frame_if_dirty();
                                 }
                             }
@@ -380,10 +460,8 @@ impl App {
                                             // renders off-track (negative or >100).
                                             let level = new_level.clamp(0, 100);
                                             self.volume_level = level;
-                                            let _ = self
-                                                .ui
-                                                .as_ref()
-                                                .map(|u| u.set_volume_level(level));
+                                            let _ =
+                                                self.ui.as_ref().map(|u| u.set_volume_level(level));
                                             // Persist to the OS.
                                             audio::set_volume(level);
                                         }
@@ -422,12 +500,9 @@ impl App {
                             power::Action::Reboot
                         };
                         self.power_submenu_open = false;
-                        let _ = self
-                            .ui
-                            .as_ref()
-                            .map(|u| u.set_power_submenu_open(false));
+                        let _ = self.ui.as_ref().map(|u| u.set_power_submenu_open(false));
                         power::perform(action);
-                        self.hide_overlay();
+                        self.hide_menu();
                         return; // consumed
                     }
                     core::PadEventKind::ButtonPressed(code)
@@ -446,8 +521,8 @@ impl App {
                         return; // consumed
                     }
                     core::PadEventKind::ButtonPressed(0x130) if self.focused_button == 3 => {
-                        // Close button: hide the overlay.
-                        self.hide_overlay();
+                        // Close button: hide the menu, keep any active toast.
+                        self.hide_menu();
                         return; // consumed
                     }
                     core::PadEventKind::ButtonPressed(0x130) if self.focused_button == 1 => {
@@ -462,10 +537,7 @@ impl App {
                             if let Some(level) = audio::get_volume() {
                                 let level = level.clamp(0, 100);
                                 self.volume_level = level;
-                                let _ = self
-                                    .ui
-                                    .as_ref()
-                                    .map(|u| u.set_volume_level(level));
+                                let _ = self.ui.as_ref().map(|u| u.set_volume_level(level));
                             }
                         }
                         self.request_frame_if_dirty();
@@ -517,7 +589,8 @@ impl App {
                 self.switch_module(id);
             }
             crate::modules::ModuleCommand::Hide => {
-                self.hide_overlay();
+                // Closing the menu must not dismiss a visible notification.
+                self.hide_menu();
             }
             crate::modules::ModuleCommand::None => {}
         }
@@ -588,59 +661,46 @@ impl App {
 
     /// Switch to a module by ID. Used by Ctx from Module::on_event.
     pub(crate) fn switch_module(&mut self, id: &str) {
-        if self.modules.activate(id) {
-            // Show the overlay if hidden.
-            if self.state.mode() == core::Mode::Hidden {
-                let _ = self.show_surface(core::Mode::Interactive);
-            }
+        if !self.modules.activate(id) {
+            return;
+        }
+        if self.state.mode() != core::Mode::Interactive {
+            self.dispatch_core(Event::Show(core::Mode::Interactive));
+        } else {
+            // The surface is already up; refresh menu state for the new module.
+            self.apply_menu(core::Mode::Interactive);
         }
     }
 
-    /// Hide the overlay (back to Hidden state). Used by Ctx from Module::on_event.
-    pub(crate) fn hide_overlay(&mut self) {
+    /// Hide the menu while leaving notifications untouched. Used by the close
+    /// button, module `Hide`, and power confirmation.
+    pub(crate) fn hide_menu(&mut self) {
         self.modules.deactivate();
-        self.handle_ipc(ipc::IpcMsg::Hide);
+        self.dispatch_core(Event::Hide);
+    }
+
+    /// Explicit hide (IPC `hide`): clear the queue and hide the menu.
+    pub(crate) fn hide_overlay(&mut self) {
+        self.clear_notifications();
+        self.modules.deactivate();
+        self.dispatch_core(Event::Hide);
     }
 
     /// Feed one event to the core state machine and execute the commands it
-    /// returns. IPC drives Show/Hide/Toggle (M1); pad events arrive in M2.
-    /// Pad grab/release arrives in M3.
+    /// returns. Commands are ordered ShowSurface, ApplyMenu, HideSurface.
     fn dispatch_core(&mut self, ev: core::Event) {
         for cmd in self.state.handle(&ev) {
             match cmd {
-                Command::Show(mode) => {
-                    let _ = self.show_surface(mode);
-                }
-                Command::Hide => {
-                    self.hide_surface();
-                    // Release pads when hiding (M3).
-                    self.pad_manager.ungrab_all();
-                    // Reset transient UI state so a subsequent show starts
-                    // clean. Without this, hiding with the volume submenu open
-                    // leaves `speaker_submenu_open == true` while
-                    // `focused_button == 0`, which hijacks navigation into the
-                    // volume branch and makes BTN_SOUTH a no-op — the user is
-                    // effectively stuck.
-                    self.speaker_submenu_open = false;
-                    self.power_submenu_open = false;
-                    self.power_selection = 0;
-                    self.focused_button = 0;
-                    if let Some(ui) = self.ui.as_ref() {
-                        let _ = ui.set_speaker_submenu_open(false);
-                        let _ = ui.set_power_submenu_open(false);
-                        let _ = ui.set_power_selection(0);
-                        let _ = ui.set_focused_button(0);
+                Command::ShowSurface => {
+                    if let Err(e) = self.ensure_surface() {
+                        eprintln!("overlayd: surface: {e}");
                     }
                 }
-                Command::Redraw => {
-                    self.request_frame_if_dirty();
+                Command::HideSurface => {
+                    self.destroy_surface();
                 }
-                Command::GrabPads(grab) => {
-                    if grab {
-                        let _ = self.pad_manager.grab_all();
-                    } else {
-                        self.pad_manager.ungrab_all();
-                    }
+                Command::ApplyMenu(mode) => {
+                    self.apply_menu(mode);
                 }
             }
         }
@@ -684,7 +744,7 @@ impl App {
     /// it changed (resolution switch while the overlay is already up).
     fn refit_surface(&mut self) {
         if self.layer.is_none() {
-            return; // Hidden: the next show_surface() re-queries anyway.
+            return; // Hidden: the next ensure_surface() re-queries anyway.
         }
         let Some(size) = self.current_output_size() else {
             return;
@@ -698,9 +758,25 @@ impl App {
         layer.commit();
     }
 
-    /// Create the Wayland layer surface (if missing) and mark Slint visible.
+    /// Create the Wayland layer surface if missing and mark Slint visible.
     /// The actual render happens on the next `configure` callback.
-    fn show_surface(&mut self, _mode: CoreMode) -> Result<(), Box<dyn Error>> {
+    fn ensure_surface(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.layer.is_some() {
+            return Ok(());
+        }
+
+        // The surface is shared by the menu and the toast. `menu_visible`
+        // decides whether menu chrome paints; a toast-only surface must stay
+        // transparent apart from the card.
+        let menu = self.state.mode() != CoreMode::Hidden;
+        self.menu_entrance_pending = menu;
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_menu_visible(menu);
+            if menu {
+                ui.set_show_animation(false);
+            }
+        }
+
         // Keep the Slint component alive while visible.
         self.ui
             .as_ref()
@@ -709,52 +785,8 @@ impl App {
             .show()
             .map_err(|e| format!("slint show: {e}"))?;
 
-        // Reset button focus when the overlay is shown.
-        self.focused_button = 0;
-        let _ = self.ui.as_ref().map(|u| u.set_focused_button(0));
-        // Close any leftover submenu state from a previous session.
-        self.speaker_submenu_open = false;
-        self.power_submenu_open = false;
-        self.power_selection = 0;
-        let _ = self
-            .ui
-            .as_ref()
-            .map(|u| u.set_speaker_submenu_open(false));
-        let _ = self
-            .ui
-            .as_ref()
-            .map(|u| u.set_power_submenu_open(false));
-        let _ = self.ui.as_ref().map(|u| u.set_power_selection(0));
         // Make sure the clock is current the moment the overlay appears.
         self.update_clock();
-
-        // Grab the gamepads so button presses drive the overlay instead of
-        // leaking through to the focused game/app. `PadManager` also grabs
-        // pads that are hotplugged while this flag is set; Hide releases them.
-        if let Err(e) = self.pad_manager.grab_all() {
-            eprintln!("overlayd: pad: grab failed: {e}");
-        }
-
-        if self.layer.is_some() {
-            // Already visible (e.g. Hud → Interactive switch): just redraw,
-            // don't re-run the entrance animation.
-            self.request_frame_if_dirty();
-            return Ok(());
-        }
-
-        // Transitioning from hidden → visible: start the bottom bar off-screen
-        // and only flip `show_animation` to true after the first frame has
-        // been drawn (otherwise Slint renders the final position immediately
-        // and nothing animates). A short one-shot timer defers the flip.
-        let _ = self.ui.as_ref().map(|u| u.set_show_animation(false));
-        let _ = self.loop_handle.insert_source(
-            Timer::from_duration(Duration::from_millis(50)),
-            move |_, _, app: &mut App| {
-                let _ = app.ui.as_ref().map(|u| u.set_show_animation(true));
-                app.slint_tick();
-                TimeoutAction::Drop
-            },
-        );
 
         // --- create the overlay surface ---------------------------------
         // Query the screen size right now (not from config): the user may
@@ -773,6 +805,9 @@ impl App {
         );
         layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         layer.set_size(size.0, size.1);
+        // Passive surface: no keyboard focus and an empty input region so
+        // pointer/touch events pass through to the app below. Never replace
+        // the empty region with `None` (that means the whole surface).
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         let input_region = Region::new(&self._compositor).map_err(|e| format!("region: {e}"))?;
         layer.set_input_region(Some(input_region.wl_region()));
@@ -784,14 +819,85 @@ impl App {
         Ok(())
     }
 
+    /// Apply menu chrome for `mode`: focus/submenu state, clock, entrance
+    /// animation and pad grabbing. Never touches notification state or its
+    /// timer.
+    fn apply_menu(&mut self, mode: CoreMode) {
+        let menu = mode != CoreMode::Hidden;
+
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_menu_visible(menu);
+        }
+
+        if menu {
+            self.reset_menu_state();
+            self.update_clock();
+
+            if self.menu_entrance_pending {
+                self.menu_entrance_pending = false;
+                // Start the bottom bar off-screen and flip the flag after the
+                // first frame so Slint actually animates the entrance.
+                if let Some(ui) = self.ui.as_ref() {
+                    ui.set_show_animation(false);
+                }
+                let _ = self.loop_handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(50)),
+                    move |_, _, app: &mut App| {
+                        let _ = app.ui.as_ref().map(|u| u.set_show_animation(true));
+                        app.slint_tick();
+                        TimeoutAction::Drop
+                    },
+                );
+            } else if let Some(ui) = self.ui.as_ref() {
+                // Surface already exists (e.g. toast-only, or Hud -> Interactive):
+                // show the bar without the deferred flip.
+                ui.set_show_animation(true);
+            }
+
+            // Grab only for the interactive menu; Hud and toast-only surfaces
+            // must leave gamepad input with the game.
+            if mode == CoreMode::Interactive {
+                if let Err(e) = self.pad_manager.grab_all() {
+                    eprintln!("overlayd: pad: grab failed: {e}");
+                }
+            } else {
+                self.pad_manager.ungrab_all();
+            }
+        } else {
+            self.reset_menu_state();
+            self.pad_manager.ungrab_all();
+            if let Some(ui) = self.ui.as_ref() {
+                ui.set_show_animation(false);
+            }
+        }
+
+        self.request_frame_if_dirty();
+    }
+
+    /// Reset transient menu state so the next show starts clean.
+    fn reset_menu_state(&mut self) {
+        self.focused_button = 0;
+        self.speaker_submenu_open = false;
+        self.power_submenu_open = false;
+        self.power_selection = 0;
+        if let Some(ui) = self.ui.as_ref() {
+            let _ = ui.set_focused_button(0);
+            let _ = ui.set_speaker_submenu_open(false);
+            let _ = ui.set_power_submenu_open(false);
+            let _ = ui.set_power_selection(0);
+        }
+    }
+
     /// Destroy the Wayland surface and free shm buffers (~0% CPU, minimal
-    /// RSS while hidden, PLAN.md §1).
-    fn hide_surface(&mut self) {
+    /// RSS while hidden, PLAN.md §1). Notification data/props are untouched;
+    /// callers clear the toast first.
+    fn destroy_surface(&mut self) {
         self.layer = None;
         self.pool = None;
         self.buffer = None;
         self.configured = false;
         self.frame_pending = false;
+        self.menu_entrance_pending = false;
         // Release Slint's extra strong reference on the component.
         if let Some(ui) = self.ui.as_ref() {
             let _ = ui.window().hide();
@@ -800,9 +906,340 @@ impl App {
         }
     }
 
+    // --- notifications ---------------------------------------------------
+
+    /// Accept a validated notification: update the queue and the visible card,
+    /// then arm its expiry timer. Returns `Err` when the timer could not be
+    /// registered, in which case the failure policy has already cleared the
+    /// queue (docs/notifications.md §5).
+    fn push_notification(&mut self, notification: Notification) -> Result<(), String> {
+        match self.notifications.push(notification) {
+            Change::Activated | Change::ReplacedCurrent => {
+                let current = self
+                    .notifications
+                    .current()
+                    .cloned()
+                    .expect("push leaves a current notification");
+                self.present_notification(&current);
+
+                // The first activation also has to make the surface exist.
+                // `NotificationVisible(true)` is idempotent when already true.
+                self.dispatch_core(Event::NotificationVisible(true));
+
+                if let Err(e) = self.restart_notify_timer(current.duration) {
+                    self.notify_timer_failed(&e);
+                    return Err(format!("timer unavailable: {e}"));
+                }
+            }
+            Change::ReplacedPending | Change::Queued | Change::QueuedDroppedOldest => {}
+        }
+        Ok(())
+    }
+
+    /// Write a slide position without scheduling a redraw. The slide timer
+    /// commits immediately after calling this, so a normal `request_redraw`
+    /// would only add a redundant (and frame-callback-gated) draw.
+    fn write_toast_progress(&mut self, progress: f32) {
+        self.toast_progress = progress;
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_toast_slide(progress);
+        }
+    }
+
+    /// Push a new slide position into Slint and request a normal redraw.
+    fn set_toast_progress(&mut self, progress: f32) {
+        self.write_toast_progress(progress);
+        self.request_frame_if_dirty();
+    }
+
+    /// Stop any in-flight slide and its timer. A new notification calls this
+    /// so a mid-exit replacement slides back in from its current position.
+    fn cancel_toast_slide(&mut self) {
+        if let Some(token) = self.toast_slide_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.toast_slide = None;
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+    }
+
+    /// Start a slide to `to` (0 = on-screen, 1 = off-screen). A calloop timer
+    /// writes an explicit position and commits a fresh buffer every 16 ms, so
+    /// the motion does not depend on Slint's animation clock or on
+    /// `wl_surface.frame` callbacks. `end` is applied on the final frame.
+    fn start_toast_slide(&mut self, to: f32, end: ToastSlideEnd) {
+        self.cancel_toast_slide();
+        let generation = self.toast_generation;
+        if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+            eprintln!("overlayd: toast slide started to={to:.3} end={end:?}");
+        }
+        self.toast_slide = Some(ToastSlide {
+            from: self.toast_progress,
+            to,
+            step: 0,
+            started: Instant::now(),
+            end,
+        });
+        let inserted = self.loop_handle.insert_source(
+            Timer::from_duration(TOAST_SLIDE_STEP),
+            move |_, _, app: &mut App| app.tick_toast_slide(generation),
+        );
+        match inserted {
+            Ok(token) => self.toast_slide_timer = Some(token),
+            Err(e) => {
+                eprintln!("overlayd: toast slide timer unavailable: {e}");
+                self.write_toast_progress(to);
+                if let Err(e) = self.commit_slide_frame() {
+                    eprintln!("overlayd: slide draw failed: {e}");
+                }
+                self.toast_slide = None;
+                self.complete_toast_slide(end);
+            }
+        }
+    }
+
+    /// One timer step of the slide. Cubic ease-out for the entrance and cubic
+    /// ease-in for the exit make the two directions exact time reverses. The
+    /// new position is committed immediately instead of waiting for a frame
+    /// callback, which is what KWin was starving.
+    fn tick_toast_slide(&mut self, generation: u64) -> TimeoutAction {
+        if self.toast_generation != generation {
+            self.toast_slide = None;
+            self.toast_slide_timer = None;
+            return TimeoutAction::Drop;
+        }
+        let Some(slide) = self.toast_slide.as_ref() else {
+            self.toast_slide_timer = None;
+            return TimeoutAction::Drop;
+        };
+        let (from, to, step, started, end) =
+            (slide.from, slide.to, slide.step, slide.started, slide.end);
+
+        // Bounded safety net: if the surface never becomes configurable, do
+        // not leave a toast-owned surface around forever.
+        if started.elapsed() >= TOAST_SLIDE_FALLBACK {
+            self.write_toast_progress(to);
+            if let Err(e) = self.commit_slide_frame() {
+                eprintln!("overlayd: slide draw failed: {e}");
+            }
+            self.toast_slide = None;
+            self.toast_slide_timer = None;
+            self.complete_toast_slide(end);
+            return TimeoutAction::Drop;
+        }
+        // Nothing to paint yet; keep waiting rather than consuming a step.
+        if !self.configured || self.layer.is_none() {
+            return TimeoutAction::ToDuration(TOAST_SLIDE_STEP);
+        }
+
+        let next_step = step + 1;
+        let t = (next_step as f32 / TOAST_SLIDE_STEPS as f32).min(1.0);
+        let eased = if to < from {
+            1.0 - (1.0 - t).powi(3) // ease-out, travelling 1 → 0
+        } else {
+            t.powi(3) // ease-in, travelling 0 → 1
+        };
+        let progress = from + (to - from) * eased;
+        if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+            eprintln!("overlayd: toast slide step {next_step}/{TOAST_SLIDE_STEPS} x={progress:.3}");
+        }
+        self.write_toast_progress(progress);
+        if let Err(e) = self.commit_slide_frame() {
+            eprintln!("overlayd: slide draw failed: {e}");
+            self.signal.stop();
+            return TimeoutAction::Drop;
+        }
+
+        if t >= 1.0 {
+            self.toast_slide = None;
+            self.toast_slide_timer = None;
+            self.complete_toast_slide(end);
+            TimeoutAction::Drop
+        } else {
+            if let Some(slide) = self.toast_slide.as_mut() {
+                slide.step = next_step;
+            }
+            TimeoutAction::ToDuration(TOAST_SLIDE_STEP)
+        }
+    }
+
+    /// Apply a slide's completion action after its final frame is committed.
+    fn complete_toast_slide(&mut self, end: ToastSlideEnd) {
+        match end {
+            ToastSlideEnd::None => {}
+            ToastSlideEnd::HideSurface => self.finish_toast_slide_out(),
+            ToastSlideEnd::PromoteNext => {
+                if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+                    eprintln!("overlayd: queue promotion slide-out finished");
+                }
+                // `Center` already promoted this item when the timer fired.
+                // Read it again so an in-place replacement during the slide
+                // wins, then give it its own entrance animation and timer.
+                let Some(next) = self.notifications.current().cloned() else {
+                    self.finish_toast_slide_out();
+                    return;
+                };
+                self.present_notification(&next);
+                if let Err(e) = self.restart_notify_timer(next.duration) {
+                    self.notify_timer_failed(&e);
+                }
+            }
+        }
+    }
+
+    /// Finalize a slide-out: drop the text (no longer visible) and let the
+    /// core destroy the surface when the menu is hidden too.
+    fn finish_toast_slide_out(&mut self) {
+        if let Some(token) = self.toast_slide_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.toast_slide = None;
+        if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+            eprintln!("overlayd: toast slide-out finished");
+        }
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_toast_title("".into());
+            ui.set_toast_description("".into());
+        }
+        self.dispatch_core(Event::NotificationVisible(false));
+    }
+
+    /// Set the Slint toast properties and run the one-shot reveal slide when
+    /// the card was not already on screen.
+    fn present_notification(&mut self, notification: &Notification) {
+        // A notification arriving during the slide-out must keep the surface
+        // alive and reuse the card instead of letting the stale timer hide it.
+        self.cancel_toast_slide();
+        // The audible cue fires whenever a notification becomes visible,
+        // including queue promotions and replacements of the current toast.
+        self.sound.play();
+
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_toast_kind(notification.kind_index());
+            ui.set_toast_level(notification.level_index());
+            ui.set_toast_title(notification.title.as_str().into());
+            ui.set_toast_description(notification.description.as_str().into());
+        }
+
+        if self.toast_visible {
+            self.request_frame_if_dirty();
+            return;
+        }
+
+        self.toast_visible = true;
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let generation = self.toast_generation;
+
+        // A genuinely hidden toast starts off-screen. A notification arriving
+        // mid-exit keeps the card's current position and slides back from it.
+        if self.toast_progress >= 0.999 {
+            self.set_toast_progress(1.0);
+        }
+        let inserted = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(50)),
+            move |_, _, app: &mut App| {
+                if app.toast_generation == generation && app.toast_visible {
+                    app.start_toast_slide(0.0, ToastSlideEnd::None);
+                }
+                TimeoutAction::Drop
+            },
+        );
+        if inserted.is_err() {
+            self.set_toast_progress(0.0);
+        }
+    }
+
+    /// Slide the card out and only then hide the surface. The core
+    /// notification flag stays set during the slide, so `destroy_surface`
+    /// cannot truncate the reverse motion. If nothing was visible, hide now.
+    fn clear_toast(&mut self) {
+        let was_visible = self.toast_visible;
+        // Invalidate a reveal that has not fired yet.
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        self.toast_visible = false;
+
+        if !was_visible || !self.state.notification_visible() {
+            self.set_toast_progress(1.0);
+            self.finish_toast_slide_out();
+            return;
+        }
+
+        if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+            eprintln!("overlayd: toast slide-out started");
+        }
+        // Keep title/description during the slide so the exit is the exact
+        // reverse of the entrance rather than an empty box sliding out.
+        self.start_toast_slide(1.0, ToastSlideEnd::HideSurface);
+    }
+
+    /// Cancel the expiry timer and invalidate its callback.
+    fn cancel_notify_timer(&mut self) {
+        if let Some(token) = self.notify_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.notify_generation = self.notify_generation.wrapping_add(1);
+    }
+
+    /// (Re)arm the expiry timer for the visible notification.
+    fn restart_notify_timer(&mut self, duration: Duration) -> Result<(), Box<dyn Error>> {
+        self.cancel_notify_timer();
+        let generation = self.notify_generation;
+        let token = self.loop_handle.insert_source(
+            Timer::from_duration(duration),
+            move |_, _, app: &mut App| {
+                app.on_notify_timeout(generation);
+                TimeoutAction::Drop
+            },
+        )?;
+        self.notify_timer = Some(token);
+        Ok(())
+    }
+
+    /// Timer callback: promote the next pending item or hide the toast.
+    fn on_notify_timeout(&mut self, generation: u64) {
+        if generation != self.notify_generation {
+            return; // stale callback
+        }
+        self.notify_timer = None;
+
+        match self.notifications.advance() {
+            Some(_next) => {
+                // The next item is already current in `Center`, but keep its
+                // content off the card until the outgoing toast has finished
+                // sliding away. Its own entrance and timer start afterwards.
+                self.toast_visible = false;
+                if std::env::var_os("OVERLAYD_DEBUG").is_some() {
+                    eprintln!("overlayd: queue promotion: slide current out first");
+                }
+                self.start_toast_slide(1.0, ToastSlideEnd::PromoteNext);
+            }
+            None => {
+                // `clear_toast` plays the reverse animation and dispatches
+                // `NotificationVisible(false)` when it finishes.
+                self.clear_toast();
+            }
+        }
+    }
+
+    /// Timer registration failed: never leave a toast visible without a
+    /// working expiry. Clear current and pending in one shot instead of
+    /// recursively draining the queue through the expiry path.
+    fn notify_timer_failed(&mut self, error: &dyn std::fmt::Display) {
+        eprintln!("overlayd: notification timer unavailable: {error}");
+        self.cancel_notify_timer();
+        self.notifications.clear();
+        self.clear_toast();
+    }
+
+    /// Explicitly clear current and pending notifications (IPC `hide`).
+    fn clear_notifications(&mut self) {
+        self.notifications.clear();
+        self.cancel_notify_timer();
+        self.clear_toast();
+    }
+
     /// Advance Slint's timers/animations and turn resulting dirtiness into a
-    /// frame-callback request. Rendering itself only ever happens inside a
-    /// frame callback (PLAN.md §2).
+    /// draw plus a frame-callback request. Toast slides bypass this path and
+    /// commit directly from their own timer.
     fn slint_tick(&mut self) {
         slint::platform::update_timers_and_animations();
         self.request_frame_if_dirty();
@@ -851,9 +1288,25 @@ impl App {
         }
     }
 
+    /// Commit one animation step immediately. Unlike the normal redraw path,
+    /// this ignores `frame_pending` and does not request another frame
+    /// callback: the slide timer is the clock, so a sparse or wedged compositor
+    /// callback must not be able to stall or collapse the motion.
+    fn commit_slide_frame(&mut self) -> Result<(), Box<dyn Error>> {
+        // This commit supersedes any earlier callback wait. Clearing the flag
+        // also keeps normal redraws unblocked if KWin never fires that old
+        // callback; a late callback is harmless (it just draws again).
+        self.frame_pending = false;
+        self.draw_inner(false)
+    }
+
     /// Render the window if dirty. Called from `configure()`, the frame
     /// callback, and directly from `request_frame_if_dirty()`.
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
+        self.draw_inner(true)
+    }
+
+    fn draw_inner(&mut self, request_frame_callback: bool) -> Result<(), Box<dyn Error>> {
         if !self.window.needs_redraw() {
             return Ok(());
         }
@@ -915,8 +1368,10 @@ impl App {
             }
         });
         if drew {
-            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-            self.frame_pending = true;
+            if request_frame_callback {
+                surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+                self.frame_pending = true;
+            }
             buffer.attach_to(&surface)?;
             self.layer.as_ref().expect("layer").commit();
         }
